@@ -1,0 +1,3 @@
+[toolchain]
+ghc = "9.12.4"
+components = ["hls"]
