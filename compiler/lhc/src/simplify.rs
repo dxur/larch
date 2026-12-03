@@ -133,56 +133,79 @@ fn global_info(p: &Program, rec: &HashSet<GlobalId>) -> Vec<GInfo> {
                 _ => GInfo::Opaque,
             },
             e @ Expr::Lam(ps, b) if e.size() <= INLINE_SIZE => {
-                GInfo::Unfold { recursive: rec.contains(&(i as GlobalId)), consumed: consumed_params(i as GlobalId, ps, b) }
+                GInfo::Unfold { recursive: rec.contains(&(i as GlobalId)), consumed: consumed_params(i as GlobalId, ps, b, rec) }
             }
             _ => GInfo::Opaque,
         })
         .collect()
 }
 
-pub(crate) fn consumed_params(me: GlobalId, ps: &[VarId], body: &Expr) -> Vec<bool> {
-    fn go(e: &Expr, me: GlobalId, ps: &[VarId], scrut: &mut [bool], pass: &mut [bool]) {
+///
+/// A parameter handed unchanged to another recursive global counts as passed
+/// on too: that global may lead back here (a class's instance function and
+/// its methods), with the same argument, so unrolling would not shrink it.
+pub(crate) fn consumed_params(me: GlobalId, ps: &[VarId], body: &Expr, rec: &HashSet<GlobalId>) -> Vec<bool> {
+    struct Cx<'a> {
+        me: GlobalId,
+        ps: &'a [VarId],
+        rec: &'a HashSet<GlobalId>,
+        scrut: Vec<bool>,
+        pass: Vec<bool>,
+    }
+    fn go(e: &Expr, cx: &mut Cx) {
         match e {
             Expr::App(f, args) => {
-                if matches!(**f, Expr::Global(g) if g == me) {
-                    for (i, a) in args.iter().enumerate() {
-                        if i < ps.len() && matches!(a, Expr::Var(v) if *v == ps[i]) {
-                            pass[i] = true;
+                match **f {
+                    Expr::Global(g) if g == cx.me => {
+                        for (i, a) in args.iter().enumerate() {
+                            if i < cx.ps.len() && matches!(a, Expr::Var(v) if *v == cx.ps[i]) {
+                                cx.pass[i] = true;
+                            }
                         }
                     }
+                    Expr::Global(g) if cx.rec.contains(&g) => {
+                        for a in args {
+                            if let Expr::Var(v) = a {
+                                if let Some(i) = cx.ps.iter().position(|p| p == v) {
+                                    cx.pass[i] = true;
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
                 }
-                go(f, me, ps, scrut, pass);
-                args.iter().for_each(|a| go(a, me, ps, scrut, pass));
+                go(f, cx);
+                args.iter().for_each(|a| go(a, cx));
             }
-            Expr::Lam(_, b) => go(b, me, ps, scrut, pass),
+            Expr::Lam(_, b) => go(b, cx),
             Expr::Let(_, r, b) => {
-                go(r, me, ps, scrut, pass);
-                go(b, me, ps, scrut, pass);
+                go(r, cx);
+                go(b, cx);
             }
             Expr::LetRec(bs, b) => {
-                bs.iter().for_each(|(_, r)| go(r, me, ps, scrut, pass));
-                go(b, me, ps, scrut, pass);
+                bs.iter().for_each(|(_, r)| go(r, cx));
+                go(b, cx);
             }
             Expr::Case(s, _, alts) => {
                 if let Expr::Var(v) = **s {
-                    if let Some(i) = ps.iter().position(|p| *p == v) {
-                        scrut[i] = true;
+                    if let Some(i) = cx.ps.iter().position(|p| *p == v) {
+                        cx.scrut[i] = true;
                     }
                 }
-                go(s, me, ps, scrut, pass);
-                alts.iter().for_each(|a| go(&a.body, me, ps, scrut, pass));
+                go(s, cx);
+                alts.iter().for_each(|a| go(&a.body, cx));
             }
             _ => {}
         }
     }
-    let mut scrut = vec![false; ps.len()];
-    let mut pass = vec![false; ps.len()];
-    go(body, me, ps, &mut scrut, &mut pass);
+    let mut cx = Cx { me, ps, rec, scrut: vec![false; ps.len()], pass: vec![false; ps.len()] };
+    go(body, &mut cx);
+    let Cx { scrut, pass, .. } = cx;
     scrut.iter().zip(&pass).map(|(s, p)| *s && !*p).collect()
 }
 
 /// Globals that can reach themselves (Tarjan's SCCs over global references).
-fn recursive_globals(p: &Program) -> HashSet<GlobalId> {
+pub(crate) fn recursive_globals(p: &Program) -> HashSet<GlobalId> {
     let n = p.globals.len();
     let edges: Vec<Vec<GlobalId>> = p
         .globals
@@ -457,7 +480,13 @@ impl Simp<'_> {
                 let mut args = args;
                 let rest_args = args.split_off(n);
                 let mut body = if rest_ps.is_empty() { *body } else { Expr::Lam(rest_ps, body) };
-                self.occ.extend(occurrences(&body));
+                // Count the parameters and what the body binds (a fresh copy
+                // has no counts yet). Not the body's other free variables:
+                // bound outside, they may occur outside too, and counting
+                // only here could make one look used once.
+                let free: HashSet<VarId> = free_vars(&body).into_iter().collect();
+                let occ = occurrences(&body);
+                self.occ.extend(occ.into_iter().filter(|(v, _)| ps.contains(v) || !free.contains(v)));
                 for (p, a) in ps.into_iter().zip(args).rev() {
                     body = Expr::Let(p, Box::new(a), Box::new(body));
                 }

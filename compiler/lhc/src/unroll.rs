@@ -37,6 +37,9 @@ const MAX_DEPTH: usize = 300;
 /// Largest configuration we keep driving.
 const MAX_CONFIG: usize = 3000;
 const MAX_STATES: usize = 20_000;
+/// Largest alternative in which a run-time case's variable is replaced by
+/// the constructor it matched.
+const KNOWN_SCOPE: usize = 400;
 /// How deep known calls nest inside a configuration's static arguments.
 const STATIC_NEST: usize = 2;
 
@@ -158,7 +161,13 @@ impl Driver<'_> {
                                     Expr::App(Box::new(Expr::Con(c)), a.binds.iter().map(|v| Expr::Var(*v)).collect())
                                 };
                                 let mut m = HashMap::from([(b, value.clone())]);
-                                if let Some(v) = scrut_var {
+                                // What the variable is, for the rest of this
+                                // path. Only where the rest is small: every
+                                // alternative specialises its own copy of it,
+                                // and a large rest (the remainder of a
+                                // program) would be copied per outcome of
+                                // every test on the variable.
+                                if let Some(v) = scrut_var.filter(|_| path_size(&body) <= KNOWN_SCOPE) {
                                     m.insert(v, value);
                                 }
                                 subst(&mut body, &m);

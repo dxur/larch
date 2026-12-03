@@ -37,7 +37,8 @@ options: -O0 (no optimisation), -O1 (simplify only), default -O2 (simplify + unr
          -i DIR (also look for modules in DIR; repeatable)
 
 env: LHC_FRONTEND (lhc-frontend binary), LHC_CORE (core library dir)
-debug: LHC_PASSES=1 (size after each pass), LHC_FUSE_DEBUG=1 (fusion sites),
+debug: LHC_PASSES=1 (size after each pass), LHC_LINT=1 (lint after each pass),
+       LHC_FUSE_DEBUG=1 (fusion sites),
        LHC_UNROLL_DEBUG=1 (residuals and run-time cases left by the unroller),
        LHC_EVAL_DEBUG=1 (which state parameters arrive evaluated),
        LHC_STATS=1 (build with heap/refcount/residue counters)";
@@ -224,10 +225,23 @@ fn load(file: &Path, opt: bool) -> Result<core::Program, String> {
     let main = prog.global("Main.main").ok_or("no `Main.main` to run")?;
     prog.retain_reachable(&[main]);
     // LHC_PASSES=1: the size of the program after each pass, on stderr.
+    // LHC_LINT=1: lint the program after each pass (names the pass that
+    // broke it).
     let trace = std::env::var_os("LHC_PASSES").is_some();
+    let lint_each = std::env::var_os("LHC_LINT").is_some();
     let size = |p: &core::Program, what: &str| {
         if trace {
             eprintln!("{what:>12}: {} nodes", p.globals.iter().map(|g| g.body.size()).sum::<usize>());
+        }
+        if lint_each {
+            let errs = p.lint();
+            if !errs.is_empty() {
+                eprintln!("{}", errors(&format!("Core lint failed after {what}"), errs.into_iter().take(10).collect()));
+                if std::env::var("LHC_LINT").as_deref() == Ok("2") {
+                    eprintln!("{}", p.pretty());
+                }
+                std::process::exit(1);
+            }
         }
     };
     if opt {
@@ -236,7 +250,9 @@ fn load(file: &Path, opt: bool) -> Result<core::Program, String> {
         size(&prog, "simplify");
         // Evaluate what can be evaluated now, then let the simplifier use it.
         if consteval::run_core(&mut prog) > 0 {
+            size(&prog, "consteval");
             simplify::simplify(&mut prog);
+            size(&prog, "simplify");
         }
         // Known dictionaries and functions passed to a function: a copy
         // of it per static argument, so no unknown call is left.
@@ -263,7 +279,9 @@ fn load(file: &Path, opt: bool) -> Result<core::Program, String> {
         }
         // Counting loops that sum polynomials become formulas.
         if closed::run(&mut prog) > 0 {
+            size(&prog, "closed");
             simplify::simplify(&mut prog);
+            size(&prog, "simplify");
         }
         // Lists built by accumulation and then walked become buffers.
         if buffers::run(&mut prog) > 0 {
@@ -286,6 +304,8 @@ fn frontend(file: &Path, out: &Path) -> Result<(), String> {
     let status = Command::new(&exe)
         .arg("--core")
         .arg(core_dir())
+        .arg("--cache")
+        .arg(repo().join("target/lhc-cache"))
         .args(INCLUDES.get().map(Vec::as_slice).unwrap_or_default().iter().flat_map(|d| ["-i", d.as_str()]))
         .arg("-o")
         .arg(out)

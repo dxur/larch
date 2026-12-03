@@ -35,6 +35,7 @@ const MAX_DUP: usize = 400;
 pub fn fuse(p: &mut Program) -> usize {
     let arity: Vec<Option<usize>> = p.globals.iter().map(|g| if let Expr::Lam(ps, _) = &g.body { Some(ps.len()) } else { None }).collect();
     let sigs = crate::strict::strictness(p, &arity);
+    let rec = crate::simplify::recursive_globals(p);
     let info: Vec<Option<Fun>> = p
         .globals
         .iter()
@@ -44,7 +45,7 @@ pub fn fuse(p: &mut Program) -> usize {
                 strict: sigs[i].as_ref().map_or(vec![false; ps.len()], |s| s.strict.clone()),
                 params: ps.clone(),
                 body: (**b).clone(),
-                consumed: consumed_params(i as GlobalId, ps, b),
+                consumed: consumed_params(i as GlobalId, ps, b, &rec),
                 // A builtin's specification is unfolded like a producer.
                 guarded: p.globals[i].spec.is_some() || guarded(i as GlobalId, b, false),
             }),

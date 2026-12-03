@@ -24,6 +24,13 @@ sum|bench/src/bin/sum.hs|100000000
 lists|bench/src/bin/lists.hs|10000000
 strings-render|bench/src/bin/strings.hs|render 1000000
 strings-words|bench/src/bin/strings.hs|words 1000000
+pipe-filter|bench/src/bin/pipelines.hs|filter 1000000
+pipe-zip|bench/src/bin/pipelines.hs|zip 1000000
+pipe-iterate|bench/src/bin/pipelines.hs|iterate 1000000
+pipe-maximum|bench/src/bin/pipelines.hs|maximum 1000000
+pipe-chars|bench/src/bin/pipelines.hs|chars 1000000
+pipe-anyall|bench/src/bin/pipelines.hs|anyall 1000000
+pipe-sort|bench/src/bin/pipelines.hs|sort 1000000
 list|examples/src/bin/list.hs|10000000
 repeat|examples/src/bin/bench.hs|repeat 10000 1000
 sharing|examples/src/bin/sharing.hs|200000
