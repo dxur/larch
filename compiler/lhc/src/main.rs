@@ -15,6 +15,7 @@ mod lift;
 mod mir;
 mod sexp;
 mod simplify;
+mod specialise;
 mod strict;
 mod unroll;
 
@@ -234,6 +235,13 @@ fn load(file: &Path, opt: bool) -> Result<core::Program, String> {
         // Evaluate what can be evaluated now, then let the simplifier use it.
         if consteval::run_core(&mut prog) > 0 {
             simplify::simplify(&mut prog);
+        }
+        // Known dictionaries and functions passed to a function: a copy
+        // of it per static argument, so no unknown call is left.
+        if specialise::specialise(&mut prog) > 0 {
+            size(&prog, "specialise");
+            simplify::simplify(&mut prog);
+            size(&prog, "simplify");
         }
         // Local loops become globals, so fusion sees them as calls.
         if lift::lift_core(&mut prog) > 0 {
