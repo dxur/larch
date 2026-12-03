@@ -16,7 +16,7 @@ import Larch.Deps
 import Larch.Doc
 import Larch.Fmt
 import Larch.Git (GitRef (..))
-import Larch.Manifest (Workspace (..), findProjectRoot, loadManifest, loadWorkspace)
+import Larch.Manifest (Manifest (..), Workspace (..), findProjectRoot, findWorkspace, loadManifest, loadWorkspace)
 import Larch.New
 import Larch.Proxy
 import Larch.Registry (publishCmd)
@@ -84,6 +84,10 @@ profileOf a = if has "--release" a || has "-r" a then Release else Dev
 larch :: [String] -> IO ()
 larch argv = case argv of
     ('+' : v) : rest -> setEnv "LARCH_TOOLCHAIN" v >> larch rest
+    cmd : rest
+        | cmd `elem` packageCommands
+        , Just (name, rest') <- takePackage rest ->
+            inPackage name (larch (cmd : rest'))
     [] -> putStr usage
     [x] | x `elem` ["-h", "--help", "help"] -> putStr usage
     [x] | x `elem` ["-V", "--version"] -> putStrLn ("larch " ++ larchVersion)
@@ -173,6 +177,47 @@ larch argv = case argv of
     cmd : _ ->
         throwLarch ("no such command: `" ++ cmd ++ "`\n\nhelp: view all commands with `larch --help`")
 
+-- | Commands that act on a package, and so accept @-p/--package <name>@.
+packageCommands :: [String]
+packageCommands =
+    ["build", "b", "check", "c", "run", "r", "test", "t", "fmt", "doc", "d", "repl", "add", "remove", "rm", "update", "tree", "publish"]
+
+-- | Take @-p NAME@ / @--package NAME@ out of the arguments (before @--@).
+takePackage :: [String] -> Maybe (String, [String])
+takePackage args =
+    let (ours, theirs) = break (== "--") args
+        go acc (f : v : xs) | f `elem` ["-p", "--package"] = Just (v, reverse acc ++ xs)
+        go acc (x : xs) = go (x : acc) xs
+        go _ [] = Nothing
+     in fmap (++ theirs) <$> go [] ours
+
+{- | Run a command in the workspace member called @name@ (from the workspace
+root or from inside any member), like cargo's @-p@.
+-}
+inPackage :: String -> IO () -> IO ()
+inPackage name act = do
+    root <- getCurrentDirectory >>= findProjectRoot
+    ws <- loadWorkspace root >>= maybe (findWorkspace root) (pure . Just)
+    case ws of
+        Nothing -> do
+            m <- loadManifest root
+            if mName m == name
+                then act
+                else throwLarch ("package `" ++ name ++ "` not found: `" ++ root ++ "` is the package `" ++ mName m ++ "` and is not in a workspace")
+        Just w -> do
+            named <- forM (wMembers w) $ \d -> (\m -> (mName m, d)) <$> loadManifest d
+            case lookup name named of
+                Just d -> withCurrentDirectory d act
+                Nothing ->
+                    throwLarch
+                        ( "package `"
+                            ++ name
+                            ++ "` is not a member of the workspace at `"
+                            ++ wRoot w
+                            ++ "`\n\nhelp: members: "
+                            ++ unwords (map fst named)
+                        )
+
 -- | At a virtual workspace root, run a per-package command in every member.
 perMember :: IO () -> IO ()
 perMember act = do
@@ -191,7 +236,7 @@ onePackage act = do
             throwLarch
                 ( "this command needs a package, but `"
                     ++ root
-                    ++ "` is a workspace root\n\nhelp: run it in a member: "
+                    ++ "` is a workspace root\n\nhelp: pick a member with `-p <name>`, or run it inside one: "
                     ++ unwords (map (makeRelative root) (wMembers w))
                 )
 
@@ -289,7 +334,8 @@ usage =
         , row "self install" "Install larch and its proxies into ~/.larch/bin"
         , ""
         , "In a workspace root ([workspace] members = [...]), build/check/test/fmt/doc/tree/update"
-        , "run for every member; all members share the root target/."
+        , "run for every member; all members share the root target/. `-p <name>` (--package)"
+        , "selects one member for any package command, from the root or inside another member."
         , ""
         , "Proxies in ~/.larch/bin: " ++ intercalate ", " proxyNames ++ ", larch-analyzer"
         , "See also: larch toolchain --help"
