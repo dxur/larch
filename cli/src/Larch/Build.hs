@@ -9,6 +9,9 @@ Conventions (cargo-like, zero configuration):
 > tests/*.hs           test suites (see "Larch.Test")
 > Build.hs             build script, run before compiling the package
 
+Packages with @compiler = "lhc"@ use the same layout but are compiled by lhc,
+the larch Haskell compiler (see "Larch.Build" § lhc).
+
 Output layout:
 
 > target/debug/<bin>                         executables
@@ -59,12 +62,13 @@ module Larch.Build (
     supportDir,
 ) where
 
+import Control.Applicative ((<|>))
 import Control.Monad
 import Data.Char (isAlphaNum, isAsciiUpper)
 import Data.IORef
 import Data.List (intercalate, isPrefixOf, isSuffixOf, nub, sort, stripPrefix)
 import Data.Map.Strict qualified as M
-import Data.Maybe (fromMaybe, mapMaybe)
+import Data.Maybe (fromMaybe, isJust, mapMaybe)
 import GHC.Clock (getMonotonicTime)
 import Larch.Hash (shortHash)
 import Larch.Manifest
@@ -795,10 +799,12 @@ buildDeps ctx dev =
         when (dev || n `elem` cNormal ctx) $ buildLib ctx (cUnits ctx M.! n)
 
 build :: Ctx -> IO ()
-build ctx = do
-    buildDeps ctx False
-    buildLib ctx (cRoot ctx)
-    mapM_ (buildBin ctx) (lBins (cLayout ctx))
+build ctx
+    | mCompiler (cM ctx) == Lhc = mapM_ (lhcBuildBin ctx) (lBins (cLayout ctx))
+    | otherwise = do
+        buildDeps ctx False
+        buildLib ctx (cRoot ctx)
+        mapM_ (buildBin ctx) (lBins (cLayout ctx))
 
 buildCmd :: Profile -> IO ()
 buildCmd prof = do
@@ -808,6 +814,10 @@ buildCmd prof = do
 checkCmd :: IO ()
 checkCmd = do
     ctx <- mkCtx Dev
+    if mCompiler (cM ctx) == Lhc then lhcCheck ctx else ghcCheck ctx
+
+ghcCheck :: Ctx -> IO ()
+ghcCheck ctx = do
     let m = cM ctx
         u = cRoot ctx
         dir = cTarget ctx </> "check" </> mName m
@@ -873,6 +883,7 @@ the dependencies (including dev-dependencies) as compiled packages.
 replCmd :: Maybe String -> [String] -> IO ()
 replCmd which extra = do
     ctx <- mkCtx Dev
+    when (mCompiler (cM ctx) == Lhc) $ throwLarch "`larch repl` is not available for lhc packages yet"
     let u = cRoot ctx
         m = uM u
     buildDeps ctx True
@@ -947,6 +958,14 @@ ideFlags file0 = do
     root <-
         findUpwards manifestName (takeDirectory file)
             >>= maybe (throwLarch ("`" ++ file ++ "` is not inside a larch package")) pure
+    ws <- loadWorkspace root
+    when (isJust ws) $
+        throwLarch ("`" ++ file ++ "` is not part of any package: the nearest " ++ manifestName ++ " (" ++ root ++ ") is a workspace, not a package")
+    m0 <- loadManifest root
+    if mCompiler m0 == Lhc then lhcIdeFlags m0 else ghcIdeFlags file root
+
+ghcIdeFlags :: FilePath -> FilePath -> IO [String]
+ghcIdeFlags file root = do
     ctx <- mkCtxAt Dev UseLock root
     let u = cRoot ctx
         m = uM u
@@ -991,3 +1010,81 @@ ideDeps file0 = do
             let candidates = [root </> "larch-toolchain.toml", lock, root </> "Build.hs"]
             present <- filterM doesFileExist candidates
             pure ((root </> manifestName) : present)
+
+------------------------------------------------------------------------------
+-- lhc
+--
+-- Packages with @compiler = "lhc"@ are compiled by lhc, which owns the
+-- language setup (core library, rebindable syntax, ...): larch asks it for
+-- the GHC flags editors need instead of keeping a copy.
+
+{- | The lhc executable: @$LHC@, else one built in an enclosing Cargo
+workspace (developing lhc itself: the newest of @target/{release,debug}/lhc@),
+else @lhc@ on the PATH.
+-}
+findLhc :: FilePath -> IO FilePath
+findLhc root = do
+    env' <- lookupEnv "LHC"
+    case env' of
+        Just p | not (null p) -> pure p
+        _ -> do
+            let up dir = do
+                    let cands = [dir </> "target" </> p </> "lhc" | p <- ["release", "debug"]]
+                    found <- filterM doesFileExist cands
+                    if not (null found)
+                        then do
+                            ts <- mapM getModificationTime found
+                            pure (Just (snd (maximum (zip ts found))))
+                        else let d = takeDirectory dir in if d == dir then pure Nothing else up d
+            local <- up root
+            onPath <- findExe "lhc"
+            maybe
+                (throwLarch "lhc not found: set $LHC, put `lhc` on the PATH, or build it (`cargo build --release` in the larch repository)")
+                pure
+                (local <|> onPath)
+
+-- | Module directories for a binary: the package's @src/@ and its own.
+lhcIncludes :: Manifest -> Bin -> [String]
+lhcIncludes m b = concat [["-i", d] | d <- srcDir m : binSrcDirs b]
+
+-- | The core library directory lhc compiles against (from its flags).
+lhcCoreDir :: FilePath -> IO (Maybe FilePath)
+lhcCoreDir lhc = do
+    flags <- lines <$> readOrFail Nothing lhc ["ide-flags"]
+    pure (case [d | f <- flags, Just d <- [stripPrefix "-i" f], not (null d)] of (d : _) -> Just d; [] -> Nothing)
+
+lhcBuildBin :: Ctx -> Bin -> IO ()
+lhcBuildBin ctx b = do
+    let u = cRoot ctx
+        m = uM u
+        exe = binExe ctx b
+        fpFile = cTarget ctx </> ".fingerprint" </> (mName m ++ "-lhc-bin-" ++ binName b)
+    lhc <- findLhc (mRoot m)
+    core <- lhcCoreDir lhc
+    let args = ["build"] ++ lhcIncludes m b ++ [binMain b, "-o", exe]
+    srcs <- allSourcesUnder (srcDir m : binSrcDirs b)
+    coreSrcs <- maybe (pure []) (\d -> allSourcesUnder [d]) core
+    fp <- fingerprint ([mRoot m </> manifestName, binMain b, lhc] ++ srcs ++ coreSrcs) args
+    ok <- fresh fpFile fp [exe]
+    unless ok $ do
+        announce u "Compiling"
+        createDirectoryIfMissing True (takeDirectory exe)
+        runOrFail Nothing lhc args
+        saveFingerprint fpFile fp
+
+lhcCheck :: Ctx -> IO ()
+lhcCheck ctx = do
+    let m = cM ctx
+    lhc <- findLhc (mRoot m)
+    timed ctx $ do
+        status "Checking" (pkgLabel m)
+        forM_ (lBins (cLayout ctx)) $ \b -> runOrFail Nothing lhc (["check"] ++ lhcIncludes m b ++ [binMain b])
+
+-- | Editor flags for a file of an lhc package: lhc's language, plus the
+-- package's module directories.
+lhcIdeFlags :: Manifest -> IO [String]
+lhcIdeFlags m = do
+    lhc <- findLhc (mRoot m)
+    layout <- discoverLayout m
+    let dirs = nub (srcDir m : concatMap binSrcDirs (lBins layout))
+    lines <$> readOrFail Nothing lhc (["ide-flags"] ++ concat [["-i", d] | d <- dirs])

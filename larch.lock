@@ -6,6 +6,14 @@ version = 1
 ghc = "9.12.4"
 
 [[package]]
+name = "bench"
+version = "0.1.0"
+
+[[package]]
+name = "examples"
+version = "0.1.0"
+
+[[package]]
 name = "larch"
 version = "0.1.0"
 

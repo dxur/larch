@@ -5,7 +5,8 @@ coercions and print what is left: lambdas, lets, cases, constructors and
 literals. Anything Core contains that lhc has no meaning for (primops, foreign
 calls, ...) is printed as an ordinary reference and fails to lower in lhc.
 
-> lhc-frontend --core DIR [--libdir DIR] -o OUT.lhcir FILE.hs...
+> lhc-frontend --core DIR [--libdir DIR] [-i DIR]... -o OUT.lhcir FILE.hs...
+> lhc-frontend --core DIR [-i DIR]... --print-flags   (the GHC flags, for editors)
 -}
 module Main (main) where
 
@@ -14,7 +15,7 @@ import Control.Monad.IO.Class (liftIO)
 import Data.ByteString qualified as BS
 import Data.Char (ord)
 import System.Environment (getArgs)
-import System.Exit (exitFailure)
+import System.Exit (exitFailure, exitSuccess)
 import System.FilePath (takeDirectory)
 import System.IO
 import System.Process (readProcess)
@@ -34,13 +35,22 @@ import GHC.Types.Var (Var, isCoVar, isTyVar, varName)
 import GHC.Unit.Module.ModGuts (ModGuts (..))
 import GHC.Utils.Outputable (showPprUnsafe)
 
-data Opts = Opts {oCore :: Maybe FilePath, oLibDir :: Maybe FilePath, oOut :: Maybe FilePath, oFiles :: [FilePath]}
+data Opts = Opts
+    { oCore :: Maybe FilePath
+    , oLibDir :: Maybe FilePath
+    , oOut :: Maybe FilePath
+    , oIncludes :: [FilePath]
+    , oPrintFlags :: Bool
+    , oFiles :: [FilePath]
+    }
 
 parseArgs :: [String] -> Opts -> Either String Opts
 parseArgs [] o = Right o
 parseArgs ("--core" : d : r) o = parseArgs r o{oCore = Just d}
 parseArgs ("--libdir" : d : r) o = parseArgs r o{oLibDir = Just d}
 parseArgs ("-o" : f : r) o = parseArgs r o{oOut = Just f}
+parseArgs ("-i" : d : r) o = parseArgs r o{oIncludes = oIncludes o ++ [d]}
+parseArgs ("--print-flags" : r) o = parseArgs r o{oPrintFlags = True}
 parseArgs (a@('-' : _) : _) _ = Left ("unknown option " ++ a)
 parseArgs (f : r) o = parseArgs r o{oFiles = oFiles o ++ [f]}
 
@@ -50,28 +60,18 @@ die' m = hPutStrLn stderr ("lhc-frontend: " ++ m) >> exitFailure
 main :: IO ()
 main = do
     args <- getArgs
-    o <- either die' pure (parseArgs args (Opts Nothing Nothing Nothing []))
+    o <- either die' pure (parseArgs args (Opts Nothing Nothing Nothing [] False []))
     core <- maybe (die' "--core DIR is required") pure (oCore o)
+    when (oPrintFlags o) $ do
+        -- For editors (HLS via larch-analyzer): the same language, no codegen.
+        mapM_ putStrLn (languageFlags core (oIncludes o))
+        exitSuccess
     out <- maybe (die' "-o OUT is required") pure (oOut o)
     when (null (oFiles o)) (die' "no input files")
     libdir <- maybe (takeWhile (/= '\n') <$> readProcess "ghc" ["--print-libdir"] "") pure (oLibDir o)
-    let srcDirs = core : map takeDirectory (oFiles o)
-        flags =
-            [ "-package-env=-"
-            , "-no-user-package-db"
-            , "-hide-all-packages"
-            , "-package=ghc-prim"
-            , "-package=ghc-bignum"
-            , "-XGHC2024"
-            , "-XRebindableSyntax"
-            , "-XImplicitPrelude"
-            , "-XNamedDefaults" -- the core library declares `default Num (Int)`
-            , "-fno-code"
-            , "-dno-typeable-binds"
-            , "-main-is"
-            , "Lhc.NoMain.main" -- main is a Program, not IO
-            ]
-                ++ ["-i" ++ d | d <- srcDirs]
+    let flags =
+            languageFlags core (oIncludes o ++ map takeDirectory (oFiles o))
+                ++ ["-fno-code", "-dno-typeable-binds"]
     mods <- runGhc (Just libdir) $ do
         dflags0 <- getSessionDynFlags
         logger <- getLogger
@@ -92,6 +92,26 @@ main = do
     hSetEncoding h utf8
     forM_ mods $ \(ms, guts) -> hPutStrLn h (emitModule ms guts)
     hClose h
+
+{- | The language lhc compiles: GHC2024 on the core library instead of
+@base@, with literals, @if@ and do-notation rebound to it. Shared with
+editors through @--print-flags@.
+-}
+languageFlags :: FilePath -> [FilePath] -> [String]
+languageFlags core dirs =
+    [ "-package-env=-"
+    , "-no-user-package-db"
+    , "-hide-all-packages"
+    , "-package=ghc-prim"
+    , "-package=ghc-bignum"
+    , "-XGHC2024"
+    , "-XRebindableSyntax"
+    , "-XImplicitPrelude"
+    , "-XNamedDefaults" -- the core library declares `default Num (Int)`
+    , "-main-is"
+    , "Lhc.NoMain.main" -- main is a Program, not IO
+    ]
+        ++ ["-i" ++ d | d <- core : dirs]
 
 -- Emitting -----------------------------------------------------------------
 

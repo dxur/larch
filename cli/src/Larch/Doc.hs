@@ -31,6 +31,12 @@ import System.FilePath
 docCmd :: Bool -> Bool -> IO ()
 docCmd open noDeps = do
     ctx <- mkCtx Dev
+    if mCompiler (uM (cRoot ctx)) == Lhc
+        then status "Skipping" (mName (uM (cRoot ctx)) ++ " (no documentation for lhc packages yet)")
+        else docGhc open noDeps ctx
+
+docGhc :: Bool -> Bool -> Ctx -> IO ()
+docGhc open noDeps ctx = do
     let root = cRoot ctx
         docRoot = takeDirectory (cTarget ctx) </> "doc"
         deps = [cUnits ctx M.! n | n <- init (cOrder ctx), n `elem` cNormal ctx]

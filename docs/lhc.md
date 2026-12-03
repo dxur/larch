@@ -171,7 +171,22 @@ runtime/
   common/         lhc-rt-common (Rust): step loop, primitive table, object layout
   native/         lhc-rt-native (Rust staticlib): linked into every compiled program
 libs/core/        the core library (Lhc.Core, Prelude)
+examples/, bench/ lhc packages (one binary per file in src/bin/)
 ```
+
+### lhc packages in larch
+
+A package with `compiler = "lhc"` in `[package]` uses the usual layout
+(`src/Main.hs`, `src/bin/*.hs`) and is built by lhc: `larch build`, `run`
+(`--release`) and `check` work; `test`, `doc` and `repl` skip it for now, and
+it cannot have dependencies yet. larch finds lhc through `$LHC`, an enclosing
+Cargo workspace's `target/{release,debug}/lhc` (when developing lhc), or the
+PATH.
+
+`larch-analyzer` gives HLS lhc's language: larch asks `lhc ide-flags`, which
+prints the front end's own GHC flags (core library on the search path, `base`
+hidden, rebindable syntax, ...), so the editor typechecks exactly what lhc
+compiles.
 
 ## Milestones
 

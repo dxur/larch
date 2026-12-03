@@ -1,0 +1,6 @@
+[package]
+name = "bench"
+version = "0.1.0"
+compiler = "lhc"
+description = "lhc benchmarks (inputs come from the command line, so nothing is computed at compile time)"
+license = "MIT"

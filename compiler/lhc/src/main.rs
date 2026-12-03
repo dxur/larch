@@ -29,8 +29,10 @@ usage: lhc run FILE.hs [-- ARGS...]      compile and run (--native: as a native 
        lhc mir FILE.hs                   print the unrolled program
        lhc ir FILE.hs -o OUT.lhcir       write the front end's IR
        lhc exec FILE.lhcir [-- ARGS...]  run an IR file
+       lhc ide-flags                     the GHC flags of lhc's language (for editors)
 
 options: -O0 (no optimisation), -O1 (simplify only), default -O2 (simplify + unroll)
+         -i DIR (also look for modules in DIR; repeatable)
 
 env: LHC_FRONTEND (lhc-frontend binary), LHC_CORE (core library dir)";
 
@@ -64,6 +66,17 @@ fn cli(args: Vec<String>) -> Result<i32, String> {
         2
     };
     let opt = level > 0;
+    // `-i DIR`: extra module directories, for every command.
+    let mut ours = ours;
+    let mut includes = Vec::new();
+    while let Some(i) = ours.iter().position(|a| a == "-i") {
+        if i + 1 >= ours.len() {
+            return Err("-i needs a directory".into());
+        }
+        includes.push(ours.remove(i + 1));
+        ours.remove(i);
+    }
+    let _ = INCLUDES.set(includes);
     let native = ours.iter().any(|a| a == "--native");
     let emit_llvm = ours.iter().any(|a| a == "--emit-llvm");
     let ours: Vec<&str> =
@@ -97,6 +110,20 @@ fn cli(args: Vec<String>) -> Result<i32, String> {
         ["check", file] => compile(Path::new(file), opt).map(|_| 0),
         ["core", file] => {
             print!("{}", compile(Path::new(file), opt)?.pretty());
+            Ok(0)
+        }
+        ["ide-flags"] => {
+            let out = Command::new(frontend_exe()?)
+                .arg("--core")
+                .arg(core_dir())
+                .args(INCLUDES.get().unwrap().iter().flat_map(|d| ["-i", d.as_str()]))
+                .arg("--print-flags")
+                .output()
+                .map_err(|e| e.to_string())?;
+            if !out.status.success() {
+                return Err(String::from_utf8_lossy(&out.stderr).into_owned());
+            }
+            print!("{}", String::from_utf8_lossy(&out.stdout));
             Ok(0)
         }
         ["ir", file, "-o", out] => frontend(Path::new(file), Path::new(out)).map(|_| 0),
@@ -213,16 +240,23 @@ fn load(file: &Path, opt: bool) -> Result<core::Program, String> {
 
 fn frontend(file: &Path, out: &Path) -> Result<(), String> {
     let exe = frontend_exe()?;
-    let core = std::env::var_os("LHC_CORE").map(PathBuf::from).unwrap_or_else(|| repo().join("libs/core"));
     let status = Command::new(&exe)
         .arg("--core")
-        .arg(&core)
+        .arg(core_dir())
+        .args(INCLUDES.get().map(Vec::as_slice).unwrap_or_default().iter().flat_map(|d| ["-i", d.as_str()]))
         .arg("-o")
         .arg(out)
         .arg(file)
         .status()
         .map_err(|e| format!("running {}: {e}", exe.display()))?;
     if status.success() { Ok(()) } else { Err(format!("{} failed to compile", file.display())) }
+}
+
+static INCLUDES: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+
+fn core_dir() -> PathBuf {
+    let d = std::env::var_os("LHC_CORE").map(PathBuf::from).unwrap_or_else(|| repo().join("libs/core"));
+    std::fs::canonicalize(&d).unwrap_or(d)
 }
 
 fn repo() -> PathBuf {

@@ -42,6 +42,7 @@ module Larch.Manifest (
     Dep (..),
     DepSource (..),
     BinDecl (..),
+    Compiler (..),
     manifestName,
     loadManifest,
     loadManifestQuiet,
@@ -88,7 +89,14 @@ data Manifest = Manifest
     , mExtraLibDirs :: [FilePath]
     , mCcOptions :: [String]
     , mBins :: [BinDecl]
+    , mCompiler :: Compiler
     }
+
+{- | Which compiler builds the package: GHC (the default), or lhc, the larch
+Haskell compiler (@compiler = "lhc"@ in @[package]@).
+-}
+data Compiler = Ghc | Lhc
+    deriving (Eq, Show)
 
 data Dep = Dep
     { depName :: String
@@ -234,7 +242,16 @@ type P = Either String
 
 fromTable :: FilePath -> Table -> P (Manifest, [String])
 fromTable root top = do
-    pkg <- tableAt "package" top >>= maybe (Left "missing required section `[package]`") Right
+    pkg <-
+        tableAt "package" top
+            >>= maybe
+                ( Left
+                    ( if M.member "workspace" top
+                        then "this is a workspace manifest (`[workspace]`, no `[package]`): it is not a package itself; run this inside one of its members"
+                        else "missing required section `[package]`"
+                    )
+                )
+                Right
     name <- reqStr "package.name" "name" pkg
     unless (validPackageName name) $
         Left
@@ -248,6 +265,12 @@ fromTable root top = do
     edition <- maybe "GHC2024" id <$> optStr "package.edition" "edition" pkg
     unless (edition `elem` editions) $
         Left ("unknown edition `" ++ edition ++ "`; expected one of: " ++ unwords editions)
+    compiler <-
+        optStr "package.compiler" "compiler" pkg >>= \case
+            Nothing -> pure Ghc
+            Just "ghc" -> pure Ghc
+            Just "lhc" -> pure Lhc
+            Just c -> Left ("unknown compiler `" ++ c ++ "`; expected `ghc` or `lhc`")
     deps <- depsAt root "dependencies" top
     devDeps <- depsAt root "dev-dependencies" top
     buildDeps <- depsAt root "build-dependencies" top
@@ -260,6 +283,8 @@ fromTable root top = do
     libs <- list "extra-libraries"
     libDirs <- list "extra-lib-dirs"
     ccOpts <- list "cc-options"
+    when (compiler == Lhc && not (null deps && null devDeps && null buildDeps)) $
+        Left "lhc packages cannot have dependencies yet (lhc compiles the core library and the package itself)"
     bins <- case M.lookup "bin" top of
         Nothing -> pure []
         Just (VArray vs) -> forM vs $ \case
@@ -268,7 +293,7 @@ fromTable root top = do
         Just v -> Left ("`bin` must be an array of tables (`[[bin]]`), found " ++ typeName v)
     let warnings =
             unused "" top ["package", "dependencies", "dev-dependencies", "build-dependencies", "build", "bin", "workspace", "profile"]
-                ++ unused "package." pkg ["name", "version", "edition", "description", "license", "authors", "repository", "homepage", "readme", "keywords", "categories"]
+                ++ unused "package." pkg ["name", "version", "edition", "compiler", "description", "license", "authors", "repository", "homepage", "readme", "keywords", "categories"]
                 ++ unused "build." buildT ["extensions", "ghc-options", "c-sources", "include-dirs", "extra-libraries", "extra-lib-dirs", "cc-options"]
                 ++ ["`[workspace]` next to `[package]` is not supported yet (only virtual workspaces); ignoring it" | M.member "workspace" top]
     pure
@@ -288,6 +313,7 @@ fromTable root top = do
             , mExtraLibDirs = libDirs
             , mCcOptions = ccOpts
             , mBins = bins
+            , mCompiler = compiler
             }
         , warnings
         )

@@ -67,6 +67,14 @@ discoverSuites root = do
 testCmd :: TestOpts -> IO ()
 testCmd o = do
     ctx <- mkCtx (if toRelease o then Release else Dev)
+    if mCompiler (cM' ctx) == Lhc
+        then status "Skipping" (mName (cM' ctx) ++ " (no test runner for lhc packages yet)")
+        else testGhc o ctx
+  where
+    cM' = uM . cRoot
+
+testGhc :: TestOpts -> Ctx -> IO ()
+testGhc o ctx = do
     let u = cRoot ctx
         m = uM u
         root = mRoot m

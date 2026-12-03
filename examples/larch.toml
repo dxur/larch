@@ -1,0 +1,6 @@
+[package]
+name = "examples"
+version = "0.1.0"
+compiler = "lhc"
+description = "Example programs for lhc, the larch Haskell compiler (one binary per file in src/bin/)"
+license = "MIT"

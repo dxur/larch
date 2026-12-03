@@ -10,7 +10,7 @@ hello
 quit
 '
 fail=0
-for f in examples/*.hs; do
+for f in examples/src/bin/*.hs; do
   ref=$(printf '%s' "$input" | "$LHC" run -O0 "$f" -- x y 2>&1; echo "exit=$?")
   for o in -O1 -O2 --native --native-checked; do
     if [ "$o" = --native-checked ]; then
