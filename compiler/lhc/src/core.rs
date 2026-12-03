@@ -81,6 +81,10 @@ pub struct Wired {
     pub integer_small: ConId,
     pub done: ConId,
     pub do_: ConId,
+    pub ok: ConId,
+    pub err: ConId,
+    pub handle: ConId,
+    pub chan: ConId,
 }
 
 pub struct Global {
@@ -601,6 +605,10 @@ pub fn lower(modules: &[Sx]) -> Result<Program, Vec<String>> {
         integer_small: l.con("GHC.Num.Integer.IS", 1),
         done: l.con("Lhc.Core.Done", 1),
         do_: l.con("Lhc.Core.Do", 2),
+        ok: l.con("Lhc.Core.Ok", 1),
+        err: l.con("Lhc.Core.Err", 1),
+        handle: l.con("Lhc.Core.Handle", 1),
+        chan: l.con("Lhc.Core.Chan", 1),
     };
 
     let mut globals = Vec::with_capacity(binds.len());

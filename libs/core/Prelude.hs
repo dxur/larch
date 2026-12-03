@@ -112,6 +112,12 @@ instance Show Bool where
 instance Show Char where
     show c = ['\'', c, '\'']
 
+-- | @do@-notation over 'Result': the first 'Err' stops the rest.
+instance Monad (Result e) where
+    return = Ok
+    Ok a >>= f = f a
+    Err e >>= _ = Err e
+
 instance Monad Program where
     return = Done
     Done a >>= f = f a
@@ -122,6 +128,10 @@ instance Monad Program where
 quot, rem :: Int -> Int -> Int
 quot = quotInt
 rem = remInt
+
+-- | The last guard: @| otherwise = ...@.
+otherwise :: Bool
+otherwise = True
 
 not :: Bool -> Bool
 not True = False
@@ -184,25 +194,90 @@ error = panic
 
 -- Programs -----------------------------------------------------------------
 
-putStr, putStrLn, eputStrLn :: String -> Program ()
-putStr s = Do (PutStr s) Done
+-- Handles: the standard streams and files. Everything below is plain
+-- Haskell over the primitives in "Lhc.Core".
+
+stdin, stdout, stderr :: Handle
+stdin = Handle 0
+stdout = Handle 1
+stderr = Handle 2
+
+hPutStr :: Handle -> String -> Program (Result String ())
+hPutStr h s = Do (Write h s) Done
+
+hGetLine :: Handle -> Program (Result String String)
+hGetLine h = Do (ReadLine h) Done
+
+-- | The rest of the handle's contents.
+hGetContents :: Handle -> Program (Result String String)
+hGetContents h = Do (ReadAll h) Done
+
+hClose :: Handle -> Program (Result String ())
+hClose h = Do (Close h) Done
+
+openFile, createFile, openAppend :: String -> Program (Result String Handle)
+openFile p = Do (OpenRead p) Done
+createFile p = Do (OpenWrite p) Done
+openAppend p = Do (OpenAppend p) Done
+
+-- | Output to the standard streams cannot usefully fail; errors are ignored.
+putStr, putStrLn, eputStr, eputStrLn :: String -> Program ()
+putStr s = Do (Write stdout s) (\_ -> Done ())
 putStrLn s = putStr (s ++ "\n")
-eputStrLn s = Do (PutErr (s ++ "\n")) Done
+eputStr s = Do (Write stderr s) (\_ -> Done ())
+eputStrLn s = eputStr (s ++ "\n")
 
 print :: Show a => a -> Program ()
 print x = putStrLn (show x)
 
+-- | A line of standard input ("" at the end of input).
 getLine :: Program String
-getLine = Do GetLine Done
+getLine = Do (ReadLine stdin) (\r -> Done (fromResult "" r))
 
 getArgs :: Program [String]
 getArgs = Do GetArgs Done
 
-readFile :: String -> Program String
-readFile p = Do (ReadFile p) Done
+readFile :: String -> Program (Result String String)
+readFile p = do
+    r <- openFile p
+    case r of
+        Err e -> return (Err e)
+        Ok h -> do
+            s <- hGetContents h
+            _ <- hClose h
+            return s
 
-writeFile :: String -> String -> Program ()
-writeFile p s = Do (WriteFile p s) Done
+writeFile, appendFile :: String -> String -> Program (Result String ())
+writeFile p s = createFile p >>= writeAll s
+appendFile p s = openAppend p >>= writeAll s
+
+writeAll :: String -> Result String Handle -> Program (Result String ())
+writeAll _ (Err e) = return (Err e)
+writeAll s (Ok h) = do
+    w <- hPutStr h s
+    c <- hClose h
+    return (w >>= \_ -> c)
+
+fromResult :: a -> Result e a -> a
+fromResult _ (Ok a) = a
+fromResult d (Err _) = d
+
+-- Threads ------------------------------------------------------------------
+
+-- | Run a program on a new thread. It shares nothing with this one.
+spawn :: Program () -> Program ()
+spawn p = Do (Spawn p) Done
+
+newChan :: Program (Chan a)
+newChan = Do NewChan Done
+
+-- | Hand a value to whoever receives on the channel (never blocks).
+send :: Chan a -> a -> Program ()
+send c x = Do (Send c x) Done
+
+-- | Wait for the next value on the channel.
+recv :: Chan a -> Program a
+recv c = Do (Recv c) Done
 
 mapM_ :: Monad m => (a -> m ()) -> [a] -> m ()
 mapM_ _ [] = return ()

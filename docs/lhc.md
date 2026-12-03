@@ -174,6 +174,28 @@ libs/core/        the core library (Lhc.Core, Prelude)
 examples/, bench/ lhc packages (one binary per file in src/bin/)
 ```
 
+### Threads, channels and files
+
+All of it is primitives in the closed table (`Lhc.Core.Prim`); the Prelude
+builds the familiar functions on top in plain Haskell (`putStr` is `Write
+stdout`, `readFile` opens, reads and closes a handle).
+
+* Files and the standard streams are handles (0, 1, 2 are stdin, stdout,
+  stderr). Expected failures — a missing file, the end of input — come back
+  as `Err` values (`Result` is a monad, so `do` stops at the first `Err`).
+* `spawn` runs a `Program ()` on a new thread; `newChan`, `send` and `recv`
+  are the only way threads talk. Threads share nothing: natively each one is
+  an OS thread with its own heap (bump region, free lists, CAFs), and a
+  spawned program or a sent value is deep-copied for its receiver, so
+  reference counts stay plain integers and nothing is ever locked on the
+  heap. `send` evaluates the message completely first (constructors all the
+  way down; functions are values), so the work happens in the sender.
+* The program ends when the main thread does. If every thread waits on a
+  channel, that is a deadlock: a panic, not a hang.
+* The reference interpreter runs the same semantics on green threads
+  (switching at every effect), so `tests/examples.sh` checks threaded
+  programs against it too.
+
 ### lhc packages in larch
 
 A package with `compiler = "lhc"` in `[package]` uses the usual layout

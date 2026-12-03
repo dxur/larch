@@ -545,6 +545,8 @@ impl Gen<'_> {
         match e {
             Expr::Lit(l) => Some(self.lit(l)),
             Expr::Erased => Some(self.erased()),
+            // A CAF is per-thread state (thread-local), not a constant.
+            Expr::Global(g) if self.arity[*g as usize].is_none() => None,
             Expr::Global(g) => Some(self.global_ref(*g)),
             Expr::Con(c) if self.con_arity(*c) == 0 => Some(self.con_value(*c)),
             Expr::App(h, xs) => {
@@ -653,7 +655,7 @@ impl Gen<'_> {
                 let mut f = F::new();
                 self.value(&mut f, &body, true);
                 self.function(&format!("@cafc{g}"), "", f);
-                let _ = writeln!(self.data, "@caf{g} = private global {{ i64, ptr }} {{ i64 {}, ptr @cafc{g} }}", header(layout::THUNK, 0));
+                let _ = writeln!(self.data, "@caf{g} = private thread_local(localexec) global {{ i64, ptr }} {{ i64 {}, ptr @cafc{g} }}", header(layout::THUNK, 0));
             }
         }
     }
@@ -1505,14 +1507,7 @@ impl Gen<'_> {
             }
             Stmt::Effect { result, prim, args: xs, next } => {
                 let a: Vec<String> = xs.iter().map(|x| format!("ptr {}", self.delay(f, x))).collect();
-                let name = match prim {
-                    Prim::PutStr => "put_str",
-                    Prim::PutErr => "put_err",
-                    Prim::GetLine => "get_line",
-                    Prim::ReadFile => "read_file",
-                    Prim::WriteFile => "write_file",
-                    Prim::GetArgs => "get_args",
-                };
+                let name = prim.symbol();
                 let r = f.t();
                 f.emit(&format!("{r} = call ptr @rt_prim_{name}({})", a.join(", ")));
                 f.env.insert(*result, Val::P(r, true));
@@ -1559,6 +1554,10 @@ impl Gen<'_> {
     // Fixed parts ----------------------------------------------------------
 
     fn prelude(&mut self) {
+        for (_, p) in Prim::TABLE {
+            let ps = vec!["ptr"; p.params().len()].join(", ");
+            let _ = writeln!(self.code, "declare ptr @rt_prim_{}({ps})", p.symbol());
+        }
         self.code.push_str(
             "declare ptr @rt_alloc(i64)
 declare void @rt_free(ptr)
@@ -1571,19 +1570,25 @@ declare ptr @rt_panic_nomatch()
 declare ptr @rt_unpack(ptr, ptr, i64)
 declare ptr @rt_show_int(i64)
 declare ptr @rt_chr(i64)
-declare ptr @rt_prim_put_str(ptr)
-declare ptr @rt_prim_put_err(ptr)
-declare ptr @rt_prim_get_line()
-declare ptr @rt_prim_read_file(ptr)
-declare ptr @rt_prim_write_file(ptr, ptr)
-declare ptr @rt_prim_get_args()
 declare ptr @rt_perform_dyn(ptr)
 declare void @rt_run_dynamic(ptr)
 declare i32 @rt_start(i32, ptr, ptr)
 
-@lhc_hp = global ptr null
-@lhc_lim = global ptr null
-@lhc_free = global [256 x ptr] zeroinitializer
+; Each thread has its own heap: bump region and free lists (shared nothing).
+@lhc_hp = thread_local(localexec) global ptr null
+@lhc_lim = thread_local(localexec) global ptr null
+@lhc_free = thread_local(localexec) global [256 x ptr] zeroinitializer
+
+; This thread's heap state, for the runtime.
+define ptr @lhc_tls_hp() {
+  ret ptr @lhc_hp
+}
+define ptr @lhc_tls_lim() {
+  ret ptr @lhc_lim
+}
+define ptr @lhc_tls_free() {
+  ret ptr @lhc_free
+}
 
 define i32 @main(i32 %argc, ptr %argv) {
   %r = call i32 @rt_start(i32 %argc, ptr %argv, ptr @lhc_main)
@@ -1823,6 +1828,10 @@ define ptr @lhc_apply_1(ptr %f, ptr %x1) {{
         table[cons::DONE] = w.done as i64;
         table[cons::DO] = w.do_ as i64;
         table[cons::INTEGER_SMALL] = w.integer_small as i64;
+        table[cons::OK] = w.ok as i64;
+        table[cons::ERR] = w.err as i64;
+        table[cons::HANDLE] = w.handle as i64;
+        table[cons::CHAN] = w.chan as i64;
         for (i, (name, _)) in Prim::TABLE.iter().enumerate() {
             table[cons::PRIMS + i] = self.p.cons.iter().position(|c| c.name == *name).map_or(-1, |c| c as i64);
         }

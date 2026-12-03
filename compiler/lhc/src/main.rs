@@ -143,7 +143,7 @@ fn run(prog: core::Program, args: Vec<String>) -> i32 {
             return 1;
         }
     };
-    lhc_rt_common::run(&mut interp, &mut lhc_rt_common::World::new(args))
+    lhc_rt_common::run(&mut interp, &lhc_rt_common::World::new(args))
 }
 
 /// Compile to a native executable: Core → MIR → LLVM IR → clang, linked
@@ -188,7 +188,7 @@ fn run_unrolled(mut prog: core::Program, args: Vec<String>) -> i32 {
         }
     };
     let mut machine = eval::MirMachine::new(interp, ir::from_mir(&m));
-    lhc_rt_common::run(&mut machine, &mut lhc_rt_common::World::new(args))
+    lhc_rt_common::run(&mut machine, &lhc_rt_common::World::new(args))
 }
 
 fn compile(file: &Path, opt: bool) -> Result<core::Program, String> {

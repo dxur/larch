@@ -77,7 +77,11 @@ pub mod cons {
     pub const DONE: usize = 6;
     pub const DO: usize = 7;
     pub const INTEGER_SMALL: usize = 8;
+    pub const OK: usize = 9;
+    pub const ERR: usize = 10;
+    pub const HANDLE: usize = 11;
+    pub const CHAN: usize = 12;
     /// Followed by one entry per `Prim::TABLE` row, in order.
-    pub const PRIMS: usize = 9;
-    pub const LEN: usize = PRIMS + 6;
+    pub const PRIMS: usize = 13;
+    pub const LEN: usize = PRIMS + 12;
 }

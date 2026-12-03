@@ -17,6 +17,9 @@ module Lhc.Core (
     -- * Programs
     Program (..),
     Prim (..),
+    Result (..),
+    Handle (..),
+    Chan (..),
 
     -- * Builtins
     integerToInt,
@@ -50,14 +53,34 @@ data Program a where
     Done :: a -> Program a
     Do :: Prim r -> (r -> Program a) -> Program a
 
--- | The closed primitive table.
+{- | The closed primitive table: everything a program can ask of the world.
+Expected failures (a missing file, the end of input) come back as 'Err'.
+-}
 data Prim r where
-    PutStr :: [Char] -> Prim ()
-    PutErr :: [Char] -> Prim ()
-    GetLine :: Prim [Char]
-    ReadFile :: [Char] -> Prim [Char]
-    WriteFile :: [Char] -> [Char] -> Prim ()
+    -- Files and the standard streams.
+    OpenRead :: [Char] -> Prim (Result [Char] Handle)
+    OpenWrite :: [Char] -> Prim (Result [Char] Handle)
+    OpenAppend :: [Char] -> Prim (Result [Char] Handle)
+    Close :: Handle -> Prim (Result [Char] ())
+    Write :: Handle -> [Char] -> Prim (Result [Char] ())
+    ReadLine :: Handle -> Prim (Result [Char] [Char])
+    ReadAll :: Handle -> Prim (Result [Char] [Char])
     GetArgs :: Prim [[Char]]
+    -- Threads: share nothing, talk over channels. A value sent (or a
+    -- program spawned) is the receiver's own from then on.
+    Spawn :: Program () -> Prim ()
+    NewChan :: Prim (Chan a)
+    Send :: Chan a -> a -> Prim ()
+    Recv :: Chan a -> Prim a
+
+-- | The outcome of something that can fail in an expected way.
+data Result e a = Ok a | Err e
+
+-- | An open file or standard stream (0, 1, 2: stdin, stdout, stderr).
+data Handle = Handle Int
+
+-- | A channel between threads.
+data Chan a = Chan Int
 
 builtin :: a
 builtin = builtin
