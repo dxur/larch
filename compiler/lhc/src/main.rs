@@ -214,15 +214,36 @@ fn load(file: &Path, opt: bool) -> Result<core::Program, String> {
     let mut prog = core::lower(&modules).map_err(|e| errors("could not lower the program", e))?;
     let main = prog.global("Main.main").ok_or("no `Main.main` to run")?;
     prog.retain_reachable(&[main]);
+    // LHC_PASSES=1: the size of the program after each pass, on stderr.
+    let trace = std::env::var_os("LHC_PASSES").is_some();
+    let size = |p: &core::Program, what: &str| {
+        if trace {
+            eprintln!("{what:>12}: {} nodes", p.globals.iter().map(|g| g.body.size()).sum::<usize>());
+        }
+    };
     if opt {
+        size(&prog, "lowered");
         simplify::simplify(&mut prog);
+        size(&prog, "simplify");
         // Evaluate what can be evaluated now, then let the simplifier use it.
         if consteval::run_core(&mut prog) > 0 {
             simplify::simplify(&mut prog);
         }
-        // Fuse producer/consumer compositions into loops.
-        if fuse::fuse(&mut prog) > 0 {
+        // Local loops become globals, so fusion sees them as calls.
+        if lift::lift_core(&mut prog) > 0 {
+            size(&prog, "lift");
             simplify::simplify(&mut prog);
+            size(&prog, "simplify");
+        }
+        // Fuse producer/consumer compositions into loops. A fused producer
+        // can make its consumer a fusion site: repeat while that happens.
+        for _ in 0..4 {
+            if fuse::fuse(&mut prog) == 0 {
+                break;
+            }
+            size(&prog, "fuse");
+            simplify::simplify(&mut prog);
+            size(&prog, "simplify");
         }
         // Counting loops that sum polynomials become formulas.
         if closed::run(&mut prog) > 0 {

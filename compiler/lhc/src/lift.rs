@@ -11,6 +11,22 @@ use std::collections::HashMap;
 use crate::core::*;
 use crate::mir::{Mir, Stmt};
 
+/// Lift the local recursive functions of every global (before the unroller:
+/// fusion only sees calls to globals, so a `where`-bound loop must be one).
+pub fn lift_core(p: &mut Program) -> usize {
+    let mut l = Lifter { new: Vec::new(), base: p.globals.len(), vars: std::mem::take(&mut p.vars) };
+    for g in 0..p.globals.len() {
+        let name = p.globals[g].name.clone();
+        let mut body = std::mem::replace(&mut p.globals[g].body, Expr::Erased);
+        l.expr(&mut body, &name);
+        p.globals[g].body = body;
+    }
+    let n = l.new.len();
+    p.globals.extend(l.new);
+    p.vars = l.vars;
+    n
+}
+
 pub fn lift(p: &mut Program, m: &mut Mir) {
     let mut l = Lifter { new: Vec::new(), base: p.globals.len(), vars: std::mem::take(&mut p.vars) };
     for g in 0..p.globals.len() {
@@ -133,7 +149,7 @@ impl Lifter {
             params.extend(ps);
             let name = format!("{owner}.{}", self.vars[*x as usize]);
             let _ = i;
-            self.new.push(Global { name, body: Expr::Lam(params, Box::new(body)) });
+            self.new.push(Global { name, body: Expr::Lam(params, Box::new(body)), lifted: true });
         }
         Some(outer)
     }

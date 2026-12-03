@@ -89,6 +89,9 @@ pub struct Wired {
 pub struct Global {
     pub name: String,
     pub body: Expr,
+    /// A local loop lifted to a global: the simplifier never unrolls it (a
+    /// `letrec` was never unrolled either).
+    pub lifted: bool,
 }
 
 pub struct Program {
@@ -613,7 +616,7 @@ pub fn lower(modules: &[Sx]) -> Result<Program, Vec<String>> {
     for (name, e) in binds {
         l.current = name.clone();
         let body = l.expr(e, &mut Vec::new());
-        globals.push(Global { name, body });
+        globals.push(Global { name, body, lifted: false });
     }
 
     for (name, user) in &l.unknown {

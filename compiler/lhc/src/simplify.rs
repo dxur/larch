@@ -382,6 +382,7 @@ impl Simp<'_> {
                     // constructor sits where the function takes it apart.
                     let ok = !recursive
                         || (self.budget > 0
+                            && !self.globals[g as usize].lifted
                             && args.iter().enumerate().any(|(i, a)| {
                                 consumed.get(i).copied().unwrap_or(false) && matches!(self.known_value(a), Some(KnownValue::Con(..)))
                             }));
