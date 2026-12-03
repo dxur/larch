@@ -26,7 +26,7 @@
 use std::collections::HashMap;
 use std::fmt::Write;
 
-use lhc_rt::Prim;
+use lhc_rt_common::Prim;
 
 use crate::core::*;
 use crate::mir::*;

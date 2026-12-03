@@ -60,7 +60,7 @@ expressed with data types, type classes and do-notation.
          parse, rename, typecheck, desugar
          ─► .lhcir  (erased Core: lambdas, lets, cases, constructors, literals)
                   ─► lhc (Rust): lower ─► passes ─► codegen
-                                   └─► linked with lhc-rt (Rust): step loop,
+                                   └─► linked with lhc-rt-native (Rust): step loop,
                                        primitive table, panics, memory
 ```
 
@@ -85,11 +85,11 @@ is ours.
        ─► lift.rs                local recursive functions become globals
        ─► strict.rs              strictness + Int representation per function
        ─► codegen.rs             LLVM IR text + memory operations
-                                 ─► clang -O2, linked with lhcrt
+                                 ─► clang -O2, linked with lhc-rt-native
 ```
 
 Native code (`lhc build`): values are pointers to heap objects
-(`runtime/src/layout.rs`); a thunk is a write-once cell (THUNK → IND, no
+(`runtime/common/src/layout.rs`); a thunk is a write-once cell (THUNK → IND, no
 blackholing). Every global function has a worker taking strict `Int`s as raw
 `i64` and returning `i64` for `Int` results, plus a boxed wrapper for unknown
 calls; known calls evaluate strict arguments first instead of allocating
@@ -167,7 +167,9 @@ cli/              larch (package manager, Haskell)
 compiler/
   frontend/       lhc-frontend (larch package, depends on `ghc`)
   lhc/            Rust: IR, lowering, interpreter, later passes + codegen
-runtime/          lhc-rt (Rust): step loop, primitive table, panic boundary
+runtime/
+  common/         lhc-rt-common (Rust): step loop, primitive table, object layout
+  native/         lhc-rt-native (Rust staticlib): linked into every compiled program
 libs/core/        the core library (Lhc.Core, Prelude)
 ```
 

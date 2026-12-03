@@ -10,8 +10,8 @@
 use std::cell::RefCell;
 use std::ffi::{CStr, c_char};
 
-use lhc_rt::layout::{self, RC_ONE, SIZE_CLASSES, cons, fresh};
-use lhc_rt::{Data, Prim, World};
+use lhc_rt_common::layout::{self, RC_ONE, SIZE_CLASSES, cons, fresh};
+use lhc_rt_common::{Data, Prim, World};
 
 type Obj = *mut u64;
 
@@ -403,7 +403,7 @@ pub unsafe extern "C" fn rt_perform_dyn(p: Obj) -> Obj {
             .iter()
             .enumerate()
             .map(|(j, k)| match k {
-                lhc_rt::Kind::Str => {
+                lhc_rt_common::Kind::Str => {
                     let x = field(p, 1 + j);
                     dup(x);
                     Data::Str(read_string(x))

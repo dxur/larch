@@ -1,5 +1,5 @@
 [package]
-name = "lhc-rt"
+name = "lhc-rt-common"
 description = "The trusted lhc runtime: step loop, primitive table, panic boundary"
 version.workspace = true
 edition.workspace = true

@@ -4,7 +4,7 @@
 //! computation stays as Core expressions (`let`, `case` scrutinees, effect
 //! arguments); control is explicit: effects, branches and jumps.
 
-use lhc_rt::Prim;
+use lhc_rt_common::Prim;
 
 use crate::core::{ConId, Expr, Pat, Program, VarId};
 

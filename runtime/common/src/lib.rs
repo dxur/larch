@@ -1,4 +1,6 @@
-//! lhc-rt: the trusted runtime.
+//! lhc-rt-common: the trusted runtime core, shared by the interpreter and the
+//! native runtime.
+//!
 //!
 //! A program is a pure value: `Done` or `Do(prim, k)`. This crate owns the
 //! only loop that performs effects. It asks the machine (interpreter today,

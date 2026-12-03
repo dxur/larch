@@ -1,5 +1,5 @@
 # The larch project: the package manager (cli/) and lhc's GHC front end.
-# Rust crates (compiler/lhc, runtime/) are in the Cargo workspace (Cargo.toml).
+# Rust crates (compiler/lhc, runtime/common, runtime/native) are in the Cargo workspace (Cargo.toml).
 # Both build into the shared target/ directory.
 [workspace]
 members = ["cli", "compiler/frontend"]

@@ -2,7 +2,7 @@
 
 use std::rc::Rc;
 
-use lhc_rt::Prim;
+use lhc_rt_common::Prim;
 
 use crate::builtins::Builtin;
 pub use crate::core::{ConId, Lit};

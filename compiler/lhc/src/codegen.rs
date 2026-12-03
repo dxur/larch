@@ -1,6 +1,6 @@
-//! Native code: lhc Core + MIR → LLVM IR (text), linked with `lhcrt`.
+//! Native code: lhc Core + MIR → LLVM IR (text), linked with `lhc-rt-native`.
 //!
-//! Object layouts are in `lhc_rt::layout`. Values are pointers to heap
+//! Object layouts are in `lhc_rt_common::layout`. Values are pointers to heap
 //! objects, except where the analysis in `strict.rs` allows raw machine
 //! integers:
 //!
@@ -32,8 +32,8 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 
-use lhc_rt::Prim;
-use lhc_rt::layout::{self, RC_ONE, SIZE_CLASSES, cons, fresh, header};
+use lhc_rt_common::Prim;
+use lhc_rt_common::layout::{self, RC_ONE, SIZE_CLASSES, cons, fresh, header};
 
 use crate::builtins::Builtin;
 use crate::core::*;

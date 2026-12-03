@@ -116,7 +116,7 @@ fn run(prog: core::Program, args: Vec<String>) -> i32 {
             return 1;
         }
     };
-    lhc_rt::run(&mut interp, &mut lhc_rt::World::new(args))
+    lhc_rt_common::run(&mut interp, &mut lhc_rt_common::World::new(args))
 }
 
 /// Compile to a native executable: Core → MIR → LLVM IR → clang, linked
@@ -144,10 +144,10 @@ fn build(file: &Path, out: &Path, keep_ll: bool) -> Result<(), String> {
     if status.success() { Ok(()) } else { Err("clang failed".into()) }
 }
 
-/// liblhcrt.a, built by cargo next to this lhc binary.
+/// liblhc_rt_native.a, built by cargo next to this lhc binary.
 fn runtime_lib() -> Result<PathBuf, String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let lib = exe.parent().unwrap().join("liblhcrt.a");
+    let lib = exe.parent().unwrap().join("liblhc_rt_native.a");
     if lib.exists() { Ok(lib) } else { Err(format!("{} not found: run `cargo build` at the repository root", lib.display())) }
 }
 
@@ -161,7 +161,7 @@ fn run_unrolled(mut prog: core::Program, args: Vec<String>) -> i32 {
         }
     };
     let mut machine = eval::MirMachine::new(interp, ir::from_mir(&m));
-    lhc_rt::run(&mut machine, &mut lhc_rt::World::new(args))
+    lhc_rt_common::run(&mut machine, &mut lhc_rt_common::World::new(args))
 }
 
 fn compile(file: &Path, opt: bool) -> Result<core::Program, String> {

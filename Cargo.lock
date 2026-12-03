@@ -6,16 +6,16 @@ version = 4
 name = "lhc"
 version = "0.1.0"
 dependencies = [
- "lhc-rt",
+ "lhc-rt-common",
 ]
 
 [[package]]
-name = "lhc-rt"
+name = "lhc-rt-common"
 version = "0.1.0"
 
 [[package]]
-name = "lhcrt"
+name = "lhc-rt-native"
 version = "0.1.0"
 dependencies = [
- "lhc-rt",
+ "lhc-rt-common",
 ]

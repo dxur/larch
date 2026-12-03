@@ -1,5 +1,5 @@
 //! M0 interpreter: a lazy evaluator over the lowered IR, driven by the
-//! runtime's step loop through [`lhc_rt::Machine`].
+//! runtime's step loop through [`lhc_rt_common::Machine`].
 //!
 //! Thunks follow the design: a write-once cell that goes from
 //! `Pending(code, env)` to `Done(value)`. There is no blackholing; evaluating a
@@ -9,7 +9,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use lhc_rt::{Data, Kind, Machine, Panic, Prim, Step};
+use lhc_rt_common::{Data, Kind, Machine, Panic, Prim, Step};
 
 use crate::builtins::Builtin;
 use crate::ir::{ConId, Expr, Lit, MirProgram, Pat, Program, Stmt};

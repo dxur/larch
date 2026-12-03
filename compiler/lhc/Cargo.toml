@@ -6,4 +6,4 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-lhc-rt = { path = "../../runtime" }
+lhc-rt-common = { path = "../../runtime/common" }
