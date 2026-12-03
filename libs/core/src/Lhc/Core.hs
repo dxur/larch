@@ -65,6 +65,10 @@ data Prim r where
     OpenAppend :: [Char] -> Prim (Result [Char] Handle)
     Close :: Handle -> Prim (Result [Char] ())
     Write :: Handle -> [Char] -> Prim (Result [Char] ())
+    -- One character. A failure is kept on the handle and reported by the
+    -- next 'Write' (which may be empty), so output can stream a character
+    -- at a time without a 'Result' per character.
+    PutChar :: Handle -> Char -> Prim ()
     ReadLine :: Handle -> Prim (Result [Char] [Char])
     ReadAll :: Handle -> Prim (Result [Char] [Char])
     GetArgs :: Prim [[Char]]
@@ -107,9 +111,33 @@ leInt = builtin
 {-# NOINLINE ltInt #-}
 {-# NOINLINE leInt #-}
 
+{- | Decimal digits. The runtime implements it; this definition is its
+specification, which the compiler unfolds where the result is consumed as
+it is produced (so no list is built). Calls left over are the builtin.
+-}
 showInt :: Int -> [Char]
-showInt = builtin
+showInt n = case ltInt n 0 of
+    False -> showDigits (topPower n 1) n
+    True -> case eqInt n (subInt (negateInt 9223372036854775807) 1) of
+        True -> '-' : '9' : showDigits 100000000000000000 223372036854775808
+        False -> '-' : showInt (negateInt n)
 {-# NOINLINE showInt #-}
+
+-- | The largest power of ten not above @n@ (from @p@; 1 when @n < 10@).
+topPower :: Int -> Int -> Int
+topPower n p = case leInt p (quotInt n 10) of
+    True -> topPower n (mulInt p 10)
+    False -> p
+
+-- | The digits of @m@, from the place value @p@ down.
+showDigits :: Int -> Int -> [Char]
+showDigits p m = case eqInt p 0 of
+    True -> []
+    False -> chrInt (addInt 48 (quotInt m p)) : showDigits (quotInt p 10) (remInt m p)
+
+-- | Numeric literals in this module (RebindableSyntax).
+fromInteger :: Integer -> Int
+fromInteger = integerToInt
 
 eqChar, ltChar :: Char -> Char -> Bool
 eqChar = builtin

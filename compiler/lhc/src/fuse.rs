@@ -26,6 +26,9 @@ use crate::simplify::consumed_params;
 /// the site and leave it as it was.
 const MAX_FUNS: usize = 24;
 const MAX_DEPTH: usize = 400;
+/// Driving steps per site: case alternatives multiply the work, which the
+/// depth bound alone does not catch.
+const MAX_STEPS: usize = 20_000;
 /// Case-of-case duplicates the outer alternatives; only when they are small.
 const MAX_DUP: usize = 400;
 
@@ -42,7 +45,8 @@ pub fn fuse(p: &mut Program) -> usize {
                 params: ps.clone(),
                 body: (**b).clone(),
                 consumed: consumed_params(i as GlobalId, ps, b),
-                guarded: guarded(i as GlobalId, b, false),
+                // A builtin's specification is unfolded like a producer.
+                guarded: p.globals[i].spec.is_some() || guarded(i as GlobalId, b, false),
             }),
             _ => None,
         })
@@ -56,9 +60,13 @@ pub fn fuse(p: &mut Program) -> usize {
         base: p.globals.len(),
         depth: 0,
         cons: p.cons.clone(),
+        specs: p.globals.iter().enumerate().filter(|(_, g)| g.spec.is_some()).map(|(i, _)| i as GlobalId).collect(),
         char_box: p.wired.char_box,
+        wired: p.wired.clone(),
         cons_con: p.wired.cons,
         site_funs: 0,
+        site_steps: 0,
+        driving: Vec::new(),
         fused: 0,
     };
     for g in 0..p.globals.len() {
@@ -83,19 +91,24 @@ struct Fun {
 
 #[derive(Clone)]
 enum Tree {
-    Call(GlobalId, Vec<Tree>),
+    /// A call; `true` for a builtin's specification, which is unfolded
+    /// below a consumer but never makes a fusion site by itself.
+    Call(GlobalId, Vec<Tree>, bool),
     /// A string literal in front of a list: `unpackAppendCString# "lit" rest`.
     Lit(std::rc::Rc<[u8]>, Box<Tree>),
     Hole(Expr),
+    /// A known value passed as an argument anyway: generalised, so a loop
+    /// counter does not make a function per value.
+    Dyn(Expr),
 }
 
 impl Tree {
     /// A producer call, possibly behind literals.
     fn produces(&self) -> bool {
         match self {
-            Tree::Call(..) => true,
+            Tree::Call(_, ks, spec) => !spec || ks.iter().any(Tree::produces),
             Tree::Lit(_, r) => r.produces(),
-            Tree::Hole(_) => false,
+            Tree::Hole(_) | Tree::Dyn(_) => false,
         }
     }
 }
@@ -123,9 +136,15 @@ struct Fuser {
     base: usize,
     depth: usize,
     cons: Vec<ConInfo>,
+    /// Builtin specifications.
+    specs: std::collections::HashSet<GlobalId>,
     char_box: ConId,
+    wired: Wired,
     cons_con: ConId,
     site_funs: usize,
+    site_steps: usize,
+    /// Shape and key of the calls being driven, outermost first.
+    driving: Vec<(String, String)>,
     fused: usize,
 }
 
@@ -207,6 +226,7 @@ impl Fuser {
         if let Some(t) = self.config(e) {
             let (n, memo) = (self.new.len(), self.memo.clone());
             self.site_funs = 0;
+            self.site_steps = 0;
             self.depth = 0;
             match self.drive_call(t) {
                 Ok(r) => {
@@ -215,6 +235,9 @@ impl Fuser {
                     return;
                 }
                 Err(Abort) => {
+                    if std::env::var_os("LHC_FUSE_DEBUG").is_some() {
+                        eprintln!("fuse: gave up (functions {}, steps {}, depth {}) on {}", self.site_funs, self.site_steps, self.depth, self.show(&self.config(e).unwrap()));
+                    }
                     self.new.truncate(n);
                     self.memo = memo;
                 }
@@ -283,6 +306,15 @@ impl Fuser {
         Some(clone_fresh(&out, &mut self.vars))
     }
 
+    /// Following the arguments that are taken apart leads to a literal.
+    fn at_literal(&self, t: &Tree) -> bool {
+        match t {
+            Tree::Lit(b, _) => !b.is_empty(),
+            Tree::Call(g, ks, _) => ks.iter().zip(&self.fun(*g).unwrap().consumed).any(|(k, c)| *c && self.at_literal(k)),
+            Tree::Hole(_) | Tree::Dyn(_) => false,
+        }
+    }
+
     fn fun(&self, g: GlobalId) -> Option<&Fun> {
         self.info.get(g as usize).and_then(|f| f.as_ref())
     }
@@ -302,7 +334,8 @@ impl Fuser {
     fn tree(&self, e: &Expr, root: bool) -> Tree {
         if !root {
             if let Some((lit, rest)) = lit_append(e) {
-                return Tree::Lit(lit.clone(), Box::new(self.tree(rest, false)));
+                let rest = self.tree(rest, false);
+                return if lit.is_empty() { rest } else { Tree::Lit(lit.clone(), Box::new(rest)) };
             }
         }
         if let Some((g, xs)) = self.call_of(e) {
@@ -318,7 +351,7 @@ impl Fuser {
                         if *c || t.produces() { t } else { Tree::Hole(x.clone()) }
                     })
                     .collect();
-                return Tree::Call(g, kids);
+                return Tree::Call(g, kids, self.specs.contains(&g));
             }
         }
         Tree::Hole(e.clone())
@@ -327,7 +360,11 @@ impl Fuser {
     /// A fusion site: a call with a producer call where it takes apart.
     fn config(&self, e: &Expr) -> Option<Tree> {
         match self.tree(e, true) {
-            t @ Tree::Call(_, _) if matches!(&t, Tree::Call(_, ks) if ks.iter().any(Tree::produces)) => Some(t),
+            // A producer where the root takes it apart (one only passed
+            // through is merely copied: no site).
+            Tree::Call(g, ks, false) if ks.iter().zip(&self.fun(g).unwrap().consumed).any(|(k, c)| *c && k.produces()) => {
+                Some(Tree::Call(g, ks, false))
+            }
             _ => None,
         }
     }
@@ -338,25 +375,56 @@ impl Fuser {
 
     fn key(&self, t: &Tree) -> String {
         match t {
-            Tree::Call(g, ks) => format!("{g}({})", ks.iter().map(|k| self.key(k)).collect::<Vec<_>>().join(",")),
+            Tree::Call(g, ks, _) => format!("{g}({})", ks.iter().map(|k| self.key(k)).collect::<Vec<_>>().join(",")),
             Tree::Lit(b, r) => format!("L{:?}({})", b, self.key(r)),
             Tree::Hole(e) if self.is_static(e) => format!("S{:?}", ir::closed(e)),
-            Tree::Hole(_) => "_".into(),
+            Tree::Hole(_) | Tree::Dyn(_) => "_".into(),
+        }
+    }
+
+    /// The key with every Int literal left open: two calls with the same
+    /// shape but different numbers are one loop.
+    fn shape(&self, t: &Tree) -> String {
+        match t {
+            Tree::Call(g, ks, _) => format!("{g}({})", ks.iter().map(|k| self.shape(k)).collect::<Vec<_>>().join(",")),
+            Tree::Lit(b, r) => format!("L{:?}({})", b, self.shape(r)),
+            Tree::Hole(Expr::Lit(Lit::Int(_))) => "I".into(),
+            Tree::Hole(e) if self.is_static(e) => format!("S{:?}", ir::closed(e)),
+            Tree::Hole(_) | Tree::Dyn(_) => "_".into(),
+        }
+    }
+
+    fn generalise(t: Tree) -> Tree {
+        match t {
+            Tree::Call(g, ks, s) => Tree::Call(g, ks.into_iter().map(Self::generalise).collect(), s),
+            Tree::Lit(b, r) => Tree::Lit(b, Box::new(Self::generalise(*r))),
+            Tree::Hole(e @ Expr::Lit(Lit::Int(_))) => Tree::Dyn(e),
+            t => t,
+        }
+    }
+
+    /// The key with names, for debugging.
+    fn show(&self, t: &Tree) -> String {
+        match t {
+            Tree::Call(g, ks, _) => format!("{}({})", self.names[*g as usize], ks.iter().map(|k| self.show(k)).collect::<Vec<_>>().join(",")),
+            Tree::Lit(b, r) => format!("{:?}++{}", String::from_utf8_lossy(b), self.show(r)),
+            Tree::Hole(e) if self.is_static(e) => format!("{:?}", ir::closed(e)),
+            Tree::Hole(_) | Tree::Dyn(_) => "_".into(),
         }
     }
 
     fn holes(&self, t: &Tree, out: &mut Vec<Expr>) {
         match t {
-            Tree::Call(_, ks) => ks.iter().for_each(|k| self.holes(k, out)),
+            Tree::Call(_, ks, _) => ks.iter().for_each(|k| self.holes(k, out)),
             Tree::Lit(_, r) => self.holes(r, out),
             Tree::Hole(e) if self.is_static(e) => {}
-            Tree::Hole(e) => out.push(e.clone()),
+            Tree::Hole(e) | Tree::Dyn(e) => out.push(e.clone()),
         }
     }
 
     fn instantiate(&mut self, t: &Tree, params: &[VarId], i: &mut usize) -> Expr {
         match t {
-            Tree::Call(g, ks) => {
+            Tree::Call(g, ks, _) => {
                 let xs = ks.iter().map(|k| self.instantiate(k, params, i)).collect();
                 Expr::App(Box::new(Expr::Global(*g)), xs)
             }
@@ -365,7 +433,7 @@ impl Fuser {
                 Expr::App(Box::new(Expr::Builtin(crate::builtins::Builtin::UnpackAppendCString)), vec![Expr::Lit(Lit::Bytes(b.clone())), rest])
             }
             Tree::Hole(e) if self.is_static(e) => clone_fresh(e, &mut self.vars),
-            Tree::Hole(_) => {
+            Tree::Hole(_) | Tree::Dyn(_) => {
                 *i += 1;
                 Expr::Var(params[*i - 1])
             }
@@ -374,7 +442,13 @@ impl Fuser {
 
     /// Fold onto an existing specialisation, or make a new one.
     fn drive_call(&mut self, t: Tree) -> R<Expr> {
-        let key = self.key(&t);
+        let mut t = t;
+        let mut key = self.key(&t);
+        let shape = self.shape(&t);
+        if !self.memo.contains_key(&key) && self.driving.iter().any(|(s, k)| *s == shape && *k != key) {
+            t = Self::generalise(t);
+            key = self.key(&t);
+        }
         let mut args = Vec::new();
         self.holes(&t, &mut args);
         let call = |h: GlobalId, args: Vec<Expr>| {
@@ -385,17 +459,26 @@ impl Fuser {
         }
         self.site_funs += 1;
         if self.site_funs > MAX_FUNS {
+            if std::env::var_os("LHC_FUSE_DEBUG").is_some() {
+                eprintln!("fuse:   function budget at {key}");
+            }
             return Err(Abort);
         }
         let params: Vec<VarId> = (0..args.len()).map(|i| fresh(&mut self.vars, &format!("f{i}"))).collect();
         let h = (self.base + self.new.len()) as GlobalId;
-        let Tree::Call(root, _) = t else { unreachable!() };
-        self.new.push(Global { name: format!("{}.fused{}", self.names[root as usize], h), body: Expr::Erased, lifted: false });
-        self.memo.insert(key, h);
+        let Tree::Call(root, _, _) = t else { unreachable!() };
+        self.new.push(Global { name: format!("{}.fused{}", self.names[root as usize], h), body: Expr::Erased, lifted: false, spec: None });
+        self.memo.insert(key.clone(), h);
+        if std::env::var_os("LHC_FUSE_DEBUG").is_some() {
+            eprintln!("fuse:   {}new {}", "  ".repeat(self.driving.len()), self.show(&t));
+        }
         let inst = self.instantiate(&t, &params, &mut 0);
         let Some((g, xs)) = self.call_of(&inst) else { unreachable!() };
         let unfolded = self.unfold(g, xs.to_vec());
-        let body = self.drive(unfolded)?;
+        self.driving.push((shape, key));
+        let body = self.drive(unfolded);
+        self.driving.pop();
+        let body = body?;
         // Driving can fold the whole body onto a call; still a function.
         self.new[h as usize - self.base].body = if params.is_empty() { body } else { Expr::Lam(params, Box::new(body)) };
         Ok(call(h, args))
@@ -414,7 +497,7 @@ impl Fuser {
     fn beta(&mut self, ps: Vec<VarId>, mut body: Expr, xs: Vec<Expr>) -> Expr {
         let mut lets = Vec::new();
         for (p, x) in ps.into_iter().zip(xs) {
-            if is_value(&x) || occurrences(&body, p) <= 1 {
+            if is_value(&x) || self.small_data(&x) || occurrences(&body, p) <= 1 {
                 replace(&mut body, p, &x, &mut self.vars, &mut true);
             } else {
                 lets.push((p, x));
@@ -428,7 +511,11 @@ impl Fuser {
 
     fn drive(&mut self, e: Expr) -> R<Expr> {
         self.depth += 1;
-        if self.depth > MAX_DEPTH {
+        self.site_steps += 1;
+        if self.depth > MAX_DEPTH || self.site_steps > MAX_STEPS {
+            if std::env::var_os("LHC_FUSE_DEBUG").is_some() && self.site_steps <= MAX_STEPS + 1 {
+                eprintln!("fuse:   depth {} steps {} at {}", self.depth, self.site_steps, format!("{:?}", e).chars().take(400).collect::<String>());
+            }
             return Err(Abort);
         }
         let r = self.drive_inner(e);
@@ -440,6 +527,14 @@ impl Fuser {
         Ok(match e {
             Expr::App(h, xs) => {
                 if let Some(t) = self.config(&Expr::App(h.clone(), xs.clone())) {
+                    // In front of a literal, step through it inline: it only
+                    // gets shorter, and a function per suffix is waste.
+                    if let (Tree::Call(g, _, _), Expr::Global(_)) = (&t, &*h) {
+                        if self.at_literal(&t) {
+                            let u = self.unfold(*g, xs);
+                            return self.drive(u);
+                        }
+                    }
                     return self.drive_call(t);
                 }
                 match *h {
@@ -454,13 +549,19 @@ impl Fuser {
                     h => {
                         let h = self.drive(h)?;
                         let xs = xs.into_iter().map(|x| self.drive(x)).collect::<R<Vec<_>>>()?;
+                        if let Expr::Builtin(b) = h {
+                            if let Some(v) = crate::simplify::fold(&self.wired, b, &xs) {
+                                return Ok(v);
+                            }
+                        }
                         Expr::App(Box::new(h), xs)
                     }
                 }
             }
             Expr::Case(s, b, alts) => self.drive_case(*s, b, alts)?,
             Expr::Let(x, r, body) => {
-                if occurrences(&body, x) <= 1 {
+                // Static data (`C# 'a'`) is free to copy: no work, no allocation.
+                if occurrences(&body, x) <= 1 || self.small_data(&r) {
                     let mut body = *body;
                     replace(&mut body, x, &r, &mut self.vars, &mut true);
                     self.drive(body)?
@@ -541,12 +642,24 @@ impl Fuser {
             }
             s => {
                 let s = self.drive(s)?;
+                if self.known(&s).is_some() {
+                    return self.drive_case(s, b, alts);
+                }
                 let alts = alts
                     .into_iter()
                     .map(|a| Ok(Alt { pat: a.pat, binds: a.binds, body: self.drive(a.body)? }))
                     .collect::<R<Vec<_>>>()?;
                 Ok(Expr::Case(Box::new(s), b, alts))
             }
+        }
+    }
+
+    /// A constructor applied to literals: static data.
+    fn small_data(&self, e: &Expr) -> bool {
+        match e {
+            Expr::Lit(_) | Expr::Con(_) => true,
+            Expr::App(h, xs) => matches!(**h, Expr::Con(_)) && xs.iter().all(|x| matches!(x, Expr::Lit(_))),
+            _ => false,
         }
     }
 

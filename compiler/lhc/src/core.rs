@@ -92,6 +92,11 @@ pub struct Global {
     /// A local loop lifted to a global: the simplifier never unrolls it (a
     /// `letrec` was never unrolled either).
     pub lifted: bool,
+    /// The Haskell definition of a builtin: the specification the fuser and
+    /// the unroller unfold where a consumer takes the result apart. The
+    /// simplifier never inlines it, and calls left at the end become the
+    /// builtin again ([`Program::lower_specs`]).
+    pub spec: Option<Builtin>,
 }
 
 pub struct Program {
@@ -164,6 +169,35 @@ impl Expr {
         }
     }
 
+    /// Replace every subexpression for which `f` gives a replacement (the
+    /// replacement is not visited).
+    pub fn rewrite(&mut self, f: &impl Fn(&Expr) -> Option<Expr>) {
+        if let Some(r) = f(self) {
+            *self = r;
+            return;
+        }
+        match self {
+            Expr::App(h, args) => {
+                h.rewrite(f);
+                args.iter_mut().for_each(|a| a.rewrite(f));
+            }
+            Expr::Lam(_, b) => b.rewrite(f),
+            Expr::Let(_, r, b) => {
+                r.rewrite(f);
+                b.rewrite(f);
+            }
+            Expr::LetRec(bs, b) => {
+                bs.iter_mut().for_each(|(_, r)| r.rewrite(f));
+                b.rewrite(f);
+            }
+            Expr::Case(s, _, alts) => {
+                s.rewrite(f);
+                alts.iter_mut().for_each(|a| a.body.rewrite(f));
+            }
+            _ => {}
+        }
+    }
+
     fn map_globals(&mut self, f: &impl Fn(GlobalId) -> GlobalId) {
         match self {
             Expr::Global(g) => *g = f(*g),
@@ -195,6 +229,25 @@ impl Program {
     }
 
     /// Keep only globals reachable from `roots`, renumbering references.
+    /// Calls to builtin specifications that are left become the builtins.
+    pub fn lower_specs(&mut self, mir: Option<&mut crate::mir::Mir>) {
+        let specs: HashMap<GlobalId, Builtin> =
+            self.globals.iter().enumerate().filter_map(|(i, g)| g.spec.map(|b| (i as GlobalId, b))).collect();
+        if specs.is_empty() {
+            return;
+        }
+        let f = |e: &Expr| match e {
+            Expr::Global(g) => specs.get(g).map(|b| Expr::Builtin(*b)),
+            _ => None,
+        };
+        for g in &mut self.globals {
+            g.body.rewrite(&f);
+        }
+        if let Some(m) = mir {
+            m.rewrite_exprs(&f);
+        }
+    }
+
     pub fn retain_reachable(&mut self, roots: &[GlobalId]) {
         let mut live = vec![false; self.globals.len()];
         let mut stack: Vec<GlobalId> = roots.to_vec();
@@ -616,7 +669,30 @@ pub fn lower(modules: &[Sx]) -> Result<Program, Vec<String>> {
     for (name, e) in binds {
         l.current = name.clone();
         let body = l.expr(e, &mut Vec::new());
-        globals.push(Global { name, body, lifted: false });
+        globals.push(Global { name, body, lifted: false, spec: None });
+    }
+
+    // A builtin whose lang item has a real body (not the `builtin`
+    // placeholder) gets that body as its specification, and references go
+    // to it.
+    let placeholder = l.global_ix.get("Lhc.Core.builtin").copied();
+    let mut specs: HashMap<Builtin, GlobalId> = HashMap::new();
+    for (i, g) in globals.iter_mut().enumerate() {
+        if let Some(b) = Builtin::from_name(&g.name) {
+            let is_placeholder = matches!(g.body, Expr::Global(x) if Some(x) == placeholder) || matches!(g.body, Expr::Erased);
+            if !is_placeholder && matches!(g.body, Expr::Lam(..)) {
+                g.spec = Some(b);
+                specs.insert(b, i as GlobalId);
+            }
+        }
+    }
+    if !specs.is_empty() {
+        for g in &mut globals {
+            g.body.rewrite(&|e| match e {
+                Expr::Builtin(b) => specs.get(b).map(|g| Expr::Global(*g)),
+                _ => None,
+            });
+        }
     }
 
     for (name, user) in &l.unknown {

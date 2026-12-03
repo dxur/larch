@@ -86,7 +86,7 @@ pub mod cons {
     pub const HANDLE: usize = 11;
     /// Followed by one entry per `Prim::TABLE` row, in order.
     pub const PRIMS: usize = 12;
-    pub const LEN: usize = PRIMS + 8;
+    pub const LEN: usize = PRIMS + 9;
 }
 
 /// Slots of the generated `lhc_stats` table (`LHC_STATS=1` builds).

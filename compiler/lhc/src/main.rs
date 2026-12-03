@@ -34,7 +34,10 @@ usage: lhc run FILE.hs [-- ARGS...]      compile and run (--native: as a native 
 options: -O0 (no optimisation), -O1 (simplify only), default -O2 (simplify + unroll)
          -i DIR (also look for modules in DIR; repeatable)
 
-env: LHC_FRONTEND (lhc-frontend binary), LHC_CORE (core library dir)";
+env: LHC_FRONTEND (lhc-frontend binary), LHC_CORE (core library dir)
+debug: LHC_PASSES=1 (size after each pass), LHC_FUSE_DEBUG=1 (fusion sites),
+       LHC_UNROLL_DEBUG=1 (residuals and run-time cases left by the unroller),
+       LHC_STATS=1 (build with heap/refcount/residue counters)";
 
 fn main() {
     // The M0 interpreter recurses on the native stack; give it plenty.
@@ -104,6 +107,7 @@ fn cli(args: Vec<String>) -> Result<i32, String> {
             if opt {
                 consteval::run(&mut prog, &mut m);
             }
+            prog.lower_specs(Some(&mut m));
             print!("{}", m.pretty(&prog));
             Ok(0)
         }
@@ -153,6 +157,7 @@ fn build(file: &Path, out: &Path, keep_ll: bool) -> Result<(), String> {
     let mut m = unroll::unroll(&mut prog);
     consteval::run(&mut prog, &mut m);
     lift::lift(&mut prog, &mut m);
+    prog.lower_specs(Some(&mut m));
     let ll = codegen::generate(&prog, &m);
     let ll_path = out.with_extension("ll");
     std::fs::write(&ll_path, ll).map_err(|e| format!("{}: {e}", ll_path.display()))?;
@@ -179,7 +184,8 @@ fn runtime_lib() -> Result<PathBuf, String> {
 }
 
 fn run_unrolled(mut prog: core::Program, args: Vec<String>) -> i32 {
-    let m = unroll::unroll(&mut prog);
+    let mut m = unroll::unroll(&mut prog);
+    prog.lower_specs(Some(&mut m));
     let interp = match eval::Interp::new(ir::from_core(&prog), "Main.main") {
         Ok(i) => i,
         Err(e) => {

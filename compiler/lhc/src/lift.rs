@@ -149,7 +149,7 @@ impl Lifter {
             params.extend(ps);
             let name = format!("{owner}.{}", self.vars[*x as usize]);
             let _ = i;
-            self.new.push(Global { name, body: Expr::Lam(params, Box::new(body)), lifted: true });
+            self.new.push(Global { name, body: Expr::Lam(params, Box::new(body)), lifted: true, spec: None });
         }
         Some(outer)
     }

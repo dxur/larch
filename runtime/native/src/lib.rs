@@ -254,9 +254,20 @@ unsafe fn field(p: Obj, i: usize) -> Obj {
     unsafe { *p.add(i) as Obj }
 }
 
-/// A new constructor; takes ownership of the fields.
+/// Static nullary constructors (header only, no count), one per entry of
+/// `lhc_cons`, filled in at start.
+static mut NULLARY: [u64; cons::LEN] = [0; cons::LEN];
+
+/// A new constructor; takes ownership of the fields. Nullary ones are static.
 unsafe fn con(which: usize, fields: &[Obj]) -> Obj {
     unsafe {
+        if fields.is_empty() {
+            let slot = (&raw mut NULLARY).cast::<u64>().add(which);
+            if *slot == 0 {
+                *slot = layout::header(layout::CON, con_id(which));
+            }
+            return slot;
+        }
         let o = alloc(1 + fields.len());
         *o = fresh(layout::CON, con_id(which));
         for (i, f) in fields.iter().enumerate() {
@@ -360,6 +371,7 @@ unsafe fn from_data(d: Data) -> Obj {
                 list(items.into_iter(), std::ptr::null_mut())
             }
             Data::Handle(h) => con(cons::HANDLE, &[int_value(h)]),
+            Data::Char(c) => char_value(c),
             Data::Ok(d) => con(cons::OK, &[from_data(*d)]),
             Data::Err(e) => con(cons::ERR, &[string(&e)]),
         }
@@ -371,6 +383,7 @@ unsafe fn from_data(d: Data) -> Obj {
 /// A bug: stop the program.
 fn die(msg: &str) -> ! {
     if let Some(w) = WORLD.get() {
+        flush_out();
         w.flush();
     }
     eprintln!("panic: {msg}");
@@ -441,9 +454,51 @@ pub unsafe extern "C" fn rt_chr(i: i64) -> Obj {
 
 // Primitives ------------------------------------------------------------------
 
+// Standard output, a character at a time -------------------------------------
+//
+// `PutChar` to stdout appends to this buffer; it is handed to the world
+// before any other primitive runs, when it fills, and at exit.
+
+static mut OUT: Vec<u8> = Vec::new();
+
+fn flush_out() {
+    unsafe {
+        let out = &mut *(&raw mut OUT);
+        if !out.is_empty() {
+            let _ = world().write_str(lhc_rt_common::STDOUT, std::str::from_utf8_unchecked(out));
+            out.clear();
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rt_prim_put_char(h: Obj, c: Obj) -> Obj {
+    unsafe {
+        let hn = boxed_int(h);
+        let cv = lhc_evo(c);
+        let ch = char::from_u32(int_of(cv) as u32).unwrap_or('\u{fffd}');
+        drop_ref(cv);
+        if hn == lhc_rt_common::STDOUT {
+            let out = &mut *(&raw mut OUT);
+            let mut b = [0; 4];
+            out.extend_from_slice(ch.encode_utf8(&mut b).as_bytes());
+            if out.len() >= 1 << 16 {
+                flush_out();
+            }
+            return con(cons::UNIT, &[]);
+        }
+        flush_out();
+        match world().perform(Prim::PutChar, vec![Data::Handle(hn), Data::Char(ch)]) {
+            Ok(d) => from_data(d),
+            Err(e) => die(&e),
+        }
+    }
+}
+
 /// Perform a primitive on its argument objects (consumed).
 unsafe fn perform(prim: Prim, args: &[Obj]) -> Obj {
     unsafe {
+        flush_out();
         let data: Vec<Data> = prim
             .params()
             .iter()
@@ -451,6 +506,7 @@ unsafe fn perform(prim: Prim, args: &[Obj]) -> Obj {
             .map(|(k, &a)| match k {
                 Kind::Str => Data::Str(read_string(a)),
                 Kind::Handle => Data::Handle(boxed_int(a)),
+                Kind::Char => Data::Char(char::from_u32(int_of(lhc_evo(a)) as u32).unwrap_or('\u{fffd}')),
             })
             .collect();
         match world().perform(prim, data) {
@@ -540,6 +596,7 @@ pub unsafe extern "C" fn rt_start(argc: i32, argv: *const *const c_char, main: e
     let _ = WORLD.set(World::new(args));
     let t = std::thread::Builder::new().stack_size(1 << 30).spawn(move || {
         main();
+        flush_out();
         world().flush();
         if checking() {
             eprintln!("lhc: {} objects live at exit", LIVE.load(Ordering::Relaxed));

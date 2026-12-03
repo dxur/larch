@@ -104,14 +104,24 @@ impl Driver<'_> {
         let mut vs = Vec::new();
         free_occurrences(e, &mut vs);
         for v in vs {
-            *self.uses.entry(v).or_insert(0) += 1;
+            let n = self.uses.entry(v).or_insert(0);
+            *n += 1;
+            // A value's `let` is live from its first use on: only then does
+            // it use what it captures.
+            if *n == 1 {
+                if let Some(d) = self.defs.get(&v).filter(|d| self.is_value(d)).cloned() {
+                    self.commit(&d);
+                }
+            }
         }
     }
 
     fn drive_simplified(&mut self, e: Expr, depth: usize) -> Stmt {
         match e {
             Expr::Let(x, r, b) => {
-                self.commit(&r);
+                if !self.is_value(&r) {
+                    self.commit(&r);
+                }
                 self.defs.insert(x, (*r).clone());
                 Stmt::Let(x, *r, Box::new(self.drive_simplified(*b, depth)))
             }
@@ -122,6 +132,11 @@ impl Driver<'_> {
             Expr::Case(s, b, alts) => {
                 if self.reducible(&s) {
                     return self.config(Expr::Case(s, b, alts), depth);
+                }
+                if std::env::var_os("LHC_UNROLL_DEBUG").is_some() {
+                    if let Expr::Var(v) = &*s {
+                        eprintln!("unroll: runtime case on {} def={} uses={:?}", self.p.vars[*v as usize], self.defs.contains_key(v), self.uses.get(v));
+                    }
                 }
                 self.commit(&s);
                 // A branch on a run-time value. Inside each alternative the
@@ -164,6 +179,7 @@ impl Driver<'_> {
                         let prim = args.pop().unwrap();
                         return self.step(prim, k, depth);
                     }
+                    if std::env::var_os("LHC_UNROLL_DEBUG").is_some() { eprintln!("unroll: residual (con): {}", self.p.pp_expr(&e, 0).chars().take(300).collect::<String>().replace('\n', " ")); }
                     return Stmt::Residual(e);
                 }
                 // A program known by name: a global, or a definition the
@@ -175,7 +191,7 @@ impl Driver<'_> {
                 match head {
                     Expr::Global(_) => self.config(e, depth),
                     Expr::Var(v) if self.defs.contains_key(v) => self.config(e, depth),
-                    _ => Stmt::Residual(e),
+                    _ => { if std::env::var_os("LHC_UNROLL_DEBUG").is_some() { eprintln!("unroll: residual (head): {}", self.p.pp_expr(&e, 0).chars().take(300).collect::<String>().replace('\n', " ")); } Stmt::Residual(e) }
                 }
             }
         }
@@ -210,7 +226,9 @@ impl Driver<'_> {
     /// constructor): copying it into a configuration is free.
     fn propagatable(&self, e: &Expr) -> bool {
         match e {
-            Expr::Var(v) => self.defs.get(v).is_some_and(|d| self.is_value(d)),
+            // A value, or a computation nothing committed uses: `propagate`
+            // moves it to its use here.
+            Expr::Var(v) => self.defs.get(v).is_some_and(|d| self.is_value(d) || self.uses.get(v).copied().unwrap_or(0) == 0),
             _ => false,
         }
     }
@@ -228,16 +246,30 @@ impl Driver<'_> {
             free_occurrences(&e, &mut vs);
             let pick = vs.iter().copied().find(|v| match self.defs.get(v) {
                 Some(d) => {
-                    self.is_value(d) || (vs.iter().filter(|x| *x == v).count() == 1 && self.uses.get(v).copied().unwrap_or(0) == 0)
+                    // Once per path: alternatives exclude each other.
+                    self.is_value(d) || (path_occurrences(&e, *v) == 1 && self.uses.get(v).copied().unwrap_or(0) == 0)
                 }
                 None => false,
             });
             let Some(v) = pick else { return e };
             let def = self.defs[&v].clone();
-            if def.size() > budget {
+            // Copies in alternatives that exclude each other cost code, not
+            // work: charge the path that has the most.
+            let copies = path_occurrences(&e, v);
+            if def.size() * copies > budget {
                 return e;
             }
-            budget -= def.size();
+            budget -= def.size() * copies;
+            if !self.is_value(&def) {
+                // Its `let` is dead now: what it used, it no longer uses.
+                let mut ws = Vec::new();
+                free_occurrences(&def, &mut ws);
+                for w in ws {
+                    if let Some(n) = self.uses.get_mut(&w) {
+                        *n = n.saturating_sub(1);
+                    }
+                }
+            }
             e = replace_var(e, v, &def, &mut self.p.vars);
         }
     }
@@ -266,12 +298,22 @@ impl Driver<'_> {
         let (key, fvs) = alpha_key(&e);
         let stmt = if let Some(&s) = self.memo.get(&key) {
             Stmt::Jump(s, fvs.iter().map(|v| Expr::Var(*v)).collect())
-        } else if depth > MAX_DEPTH || e.size() > MAX_CONFIG || self.states.len() > MAX_STATES {
-            Stmt::Residual(e)
+        } else if depth > MAX_DEPTH || path_size(&e) > MAX_CONFIG || self.states.len() > MAX_STATES {
+            { if std::env::var_os("LHC_UNROLL_DEBUG").is_some() { eprintln!("unroll: residual (limit depth {depth} size {}): {}", e.size(), self.p.pp_expr(&e, 0).chars().take(300).collect::<String>().replace('\n', " ")); } Stmt::Residual(e) }
         } else {
             let s = self.states.len() as StateId;
             self.states.push(None);
             self.memo.insert(key, s);
+            if std::env::var_os("LHC_UNROLL_DEBUG").is_some() {
+                for v in &fvs {
+                    if let Some(d) = self.defs.get(v) {
+                        let mut occ = Vec::new();
+                        free_occurrences(&e, &mut occ);
+                        eprintln!("unroll:   occurrences {} in {}", occ.iter().filter(|x| *x == v).count(), self.p.pp_expr(&e, 0).chars().take(1500).collect::<String>());
+                        eprintln!("unroll: state {s} parameter {}_{v} has a definition (uses {:?}, size {}): {}", self.p.vars[*v as usize], self.uses.get(v), d.size(), self.p.pp_expr(d, 0).chars().take(150).collect::<String>().replace('\n', " "));
+                    }
+                }
+            }
             // The state is closed over its free variables: they become parameters.
             let params: Vec<VarId> = fvs
                 .iter()
@@ -322,6 +364,9 @@ impl Driver<'_> {
                 Expr::App(f, args)
             }
             other => {
+                if std::env::var_os("LHC_UNROLL_DEBUG").is_some() && !matches!(other, Expr::Lit(_)) {
+                    eprintln!("unroll: parameter (nest {nest}, general {general}): {}", self.p.pp_expr(&other, 0).chars().take(200).collect::<String>().replace('\n', " "));
+                }
                 let v = self.fresh("a");
                 lets.push((v, other));
                 Expr::Var(v)
@@ -365,6 +410,34 @@ impl Driver<'_> {
 
 /// Size, with string literals weighted by length: unrolling that consumes a
 /// literal makes the configuration strictly smaller.
+/// Uses of `v` on the path through `e` that uses it most: alternatives
+/// exclude each other. A lambda counts as its body (IO continuations run
+/// once).
+fn path_occurrences(e: &Expr, v: VarId) -> usize {
+    match e {
+        Expr::Var(x) => (*x == v) as usize,
+        Expr::App(h, xs) => path_occurrences(h, v) + xs.iter().map(|x| path_occurrences(x, v)).sum::<usize>(),
+        Expr::Lam(_, b) => path_occurrences(b, v),
+        Expr::Let(_, r, b) => path_occurrences(r, v) + path_occurrences(b, v),
+        Expr::LetRec(bs, b) => bs.iter().map(|(_, r)| path_occurrences(r, v)).sum::<usize>() + path_occurrences(b, v),
+        Expr::Case(s, _, alts) => path_occurrences(s, v) + alts.iter().map(|a| path_occurrences(&a.body, v)).max().unwrap_or(0),
+        _ => 0,
+    }
+}
+
+/// Size of the largest path through `e`: of a case's alternatives only one
+/// runs, and driving keeps only one once the scrutinee is known.
+fn path_size(e: &Expr) -> usize {
+    match e {
+        Expr::App(h, xs) => 1 + path_size(h) + xs.iter().map(path_size).sum::<usize>(),
+        Expr::Lam(_, b) => 1 + path_size(b),
+        Expr::Let(_, r, b) => 1 + path_size(r) + path_size(b),
+        Expr::LetRec(bs, b) => 1 + bs.iter().map(|(_, r)| path_size(r)).sum::<usize>() + path_size(b),
+        Expr::Case(s, _, alts) => 1 + path_size(s) + alts.iter().map(|a| path_size(&a.body)).max().unwrap_or(0),
+        _ => 1,
+    }
+}
+
 fn measure(e: &Expr) -> usize {
     match e {
         Expr::Lit(Lit::Bytes(s)) => 1 + s.len(),

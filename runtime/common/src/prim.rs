@@ -14,6 +14,7 @@ pub enum Prim {
     OpenAppend,
     Close,
     Write,
+    PutChar,
     ReadLine,
     ReadAll,
     GetArgs,
@@ -26,6 +27,7 @@ pub enum Data {
     Str(String),
     StrList(Vec<String>),
     Handle(i64),
+    Char(char),
     /// `Ok x` / `Err message`: expected failures are values.
     Ok(Box<Data>),
     Err(String),
@@ -37,6 +39,7 @@ pub enum Kind {
     Str,
     /// `Handle n`: a constructor around an `Int`.
     Handle,
+    Char,
 }
 
 impl Prim {
@@ -47,6 +50,7 @@ impl Prim {
         ("Lhc.Core.OpenAppend", Prim::OpenAppend),
         ("Lhc.Core.Close", Prim::Close),
         ("Lhc.Core.Write", Prim::Write),
+        ("Lhc.Core.PutChar", Prim::PutChar),
         ("Lhc.Core.ReadLine", Prim::ReadLine),
         ("Lhc.Core.ReadAll", Prim::ReadAll),
         ("Lhc.Core.GetArgs", Prim::GetArgs),
@@ -61,6 +65,7 @@ impl Prim {
             Prim::OpenRead | Prim::OpenWrite | Prim::OpenAppend => &[Kind::Str],
             Prim::Close | Prim::ReadLine | Prim::ReadAll => &[Kind::Handle],
             Prim::Write => &[Kind::Handle, Kind::Str],
+            Prim::PutChar => &[Kind::Handle, Kind::Char],
             Prim::GetArgs => &[],
         }
     }
@@ -73,6 +78,7 @@ impl Prim {
             Prim::OpenAppend => "open_append",
             Prim::Close => "close",
             Prim::Write => "write",
+            Prim::PutChar => "put_char",
             Prim::ReadLine => "read_line",
             Prim::ReadAll => "read_all",
             Prim::GetArgs => "get_args",
@@ -93,6 +99,8 @@ enum Stream {
 pub struct World {
     args: Vec<String>,
     handles: Mutex<Vec<Option<Arc<Mutex<Stream>>>>>,
+    /// A `PutChar` failure per handle, reported by the next `Write`.
+    sticky: Mutex<Vec<(i64, String)>>,
 }
 
 pub const STDIN: i64 = 0;
@@ -102,7 +110,11 @@ pub const STDERR: i64 = 2;
 impl World {
     pub fn new(args: Vec<String>) -> World {
         let std = [Stream::Stdin, Stream::Stdout(BufWriter::new(io::stdout())), Stream::Stderr];
-        World { args, handles: Mutex::new(std.into_iter().map(|s| Some(Arc::new(Mutex::new(s)))).collect()) }
+        World {
+            args,
+            handles: Mutex::new(std.into_iter().map(|s| Some(Arc::new(Mutex::new(s)))).collect()),
+            sticky: Mutex::new(Vec::new()),
+        }
     }
 
     fn handle(&self, h: i64) -> Option<Arc<Mutex<Stream>>> {
@@ -173,12 +185,33 @@ impl World {
                     },
                 }
             }
+            Prim::PutChar => {
+                let h = handle_arg(&mut args).ok_or_else(|| bad("a handle"))?;
+                let c = match args.next() {
+                    Some(Data::Char(c)) => c,
+                    _ => return Err(bad("a character")),
+                };
+                if let Err(e) = self.write_str(h, c.encode_utf8(&mut [0; 4])) {
+                    let mut st = self.sticky.lock().unwrap();
+                    if !st.iter().any(|(x, _)| *x == h) {
+                        st.push((h, e));
+                    }
+                }
+                Data::Unit
+            }
             Prim::Write => {
                 let h = handle_arg(&mut args).ok_or_else(|| bad("a handle"))?;
                 let s = match args.next() {
                     Some(Data::Str(s)) => s,
                     _ => return Err(bad("a string")),
                 };
+                let earlier = {
+                    let mut st = self.sticky.lock().unwrap();
+                    st.iter().position(|(x, _)| *x == h).map(|i| st.remove(i).1)
+                };
+                if let Some(e) = earlier {
+                    return Ok(Data::Err(e));
+                }
                 if h == STDERR {
                     self.flush();
                 }
@@ -230,6 +263,23 @@ impl World {
             }
             Prim::GetArgs => Data::StrList(self.args.clone()),
         })
+    }
+}
+
+impl World {
+    /// Write to a handle; the error message on failure.
+    pub fn write_str(&self, h: i64, s: &str) -> Result<(), String> {
+        if h == STDERR {
+            self.flush();
+        }
+        let Some(st) = self.handle(h) else { return Err(format!("handle {h} is not open")) };
+        let r = match &mut *st.lock().unwrap() {
+            Stream::Stdout(w) => w.write_all(s.as_bytes()),
+            Stream::Stderr => io::stderr().write_all(s.as_bytes()),
+            Stream::Writer(w) => w.write_all(s.as_bytes()),
+            _ => return Err(format!("handle {h} is not open for writing")),
+        };
+        r.map_err(|e| format!("write: {e}"))
     }
 }
 

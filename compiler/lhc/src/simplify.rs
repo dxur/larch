@@ -123,6 +123,7 @@ fn global_info(p: &Program, rec: &HashSet<GlobalId>) -> Vec<GInfo> {
         .iter()
         .enumerate()
         .map(|(i, g)| match &g.body {
+            _ if g.spec.is_some() => GInfo::Opaque,
             Expr::Global(j) if *j as usize == i => GInfo::Opaque,
             e if e.is_atom() => GInfo::Alias(e.clone()),
             Expr::App(f, args) => match **f {
@@ -700,53 +701,69 @@ impl Simp<'_> {
         Expr::Case(Box::new(scrut), b, alts)
     }
 
-    /// Constant folding.
     fn fold(&self, b: Builtin, args: &[Expr]) -> Option<Expr> {
-        use Builtin::*;
-        let int = |e: &Expr| match e {
-            Expr::Lit(Lit::Int(i)) => Some(*i),
+        fold(self.wired, b, args)
+    }
+}
+
+/// Constant folding of a builtin applied to known arguments.
+pub fn fold(w: &Wired, b: Builtin, args: &[Expr]) -> Option<Expr> {
+    use Builtin::*;
+    let int = |e: &Expr| match e {
+        Expr::Lit(Lit::Int(i)) => Some(*i),
+        _ => None,
+    };
+    let chr = |e: &Expr| match con_app(e) {
+        Some((c, f)) if c == w.char_box => match f.as_slice() {
+            [Expr::Lit(Lit::Char(ch))] => Some(*ch),
             _ => None,
-        };
-        let chr = |e: &Expr| match self.con_app(e) {
-            Some((c, f)) if c == self.wired.char_box => match f.as_slice() {
-                [Expr::Lit(Lit::Char(ch))] => Some(*ch),
-                _ => None,
-            },
-            _ => None,
-        };
-        let boolean = |v: bool| Expr::Con(if v { self.wired.true_ } else { self.wired.false_ });
-        Some(match b {
-            IntegerToInt => match self.con_app(&args[0]) {
-                Some((c, f)) if c == self.wired.integer_small => Expr::Lit(Lit::Int(int(f.first()?)?)),
-                _ => return None,
-            },
-            AddInt => Expr::Lit(Lit::Int(int(&args[0])?.wrapping_add(int(&args[1])?))),
-            SubInt => Expr::Lit(Lit::Int(int(&args[0])?.wrapping_sub(int(&args[1])?))),
-            MulInt => Expr::Lit(Lit::Int(int(&args[0])?.wrapping_mul(int(&args[1])?))),
-            QuotInt if int(&args[1])? != 0 => Expr::Lit(Lit::Int(int(&args[0])?.wrapping_div(int(&args[1])?))),
-            RemInt if int(&args[1])? != 0 => Expr::Lit(Lit::Int(int(&args[0])?.wrapping_rem(int(&args[1])?))),
-            NegateInt => Expr::Lit(Lit::Int(int(&args[0])?.wrapping_neg())),
-            EqInt => boolean(int(&args[0])? == int(&args[1])?),
-            LtInt => boolean(int(&args[0])? < int(&args[1])?),
-            LeInt => boolean(int(&args[0])? <= int(&args[1])?),
-            EqChar => boolean(chr(&args[0])? == chr(&args[1])?),
-            LtChar => boolean(chr(&args[0])? < chr(&args[1])?),
-            OrdChar => Expr::Lit(Lit::Int(chr(&args[0])? as i64)),
-            // "a" ++ ("b" ++ r)  ==>  "ab" ++ r ;  "a" ++ "b"  ==>  "ab" ;  "" ++ r  ==>  r
-            UnpackAppendCString => {
-                let Expr::Lit(Lit::Bytes(s1)) = &args[0] else { return None };
-                if s1.is_empty() {
-                    return Some(args[1].clone());
-                }
-                let Expr::App(f, tail) = &args[1] else { return None };
-                let cat = |s2: &[u8]| Expr::Lit(Lit::Bytes([&s1[..], s2].concat().into()));
-                match (&**f, tail.as_slice()) {
-                    (Expr::Builtin(UnpackCString), [Expr::Lit(Lit::Bytes(s2))]) => Expr::App(f.clone(), vec![cat(s2)]),
-                    (Expr::Builtin(UnpackAppendCString), [Expr::Lit(Lit::Bytes(s2)), r]) => Expr::App(f.clone(), vec![cat(s2), r.clone()]),
-                    _ => return None,
-                }
-            }
+        },
+        _ => None,
+    };
+    let boolean = |v: bool| Expr::Con(if v { w.true_ } else { w.false_ });
+    Some(match b {
+        IntegerToInt => match con_app(&args[0]) {
+            Some((c, f)) if c == w.integer_small => Expr::Lit(Lit::Int(int(f.first()?)?)),
             _ => return None,
-        })
+        },
+        AddInt => Expr::Lit(Lit::Int(int(&args[0])?.wrapping_add(int(&args[1])?))),
+        SubInt => Expr::Lit(Lit::Int(int(&args[0])?.wrapping_sub(int(&args[1])?))),
+        MulInt => Expr::Lit(Lit::Int(int(&args[0])?.wrapping_mul(int(&args[1])?))),
+        QuotInt if int(&args[1])? != 0 => Expr::Lit(Lit::Int(int(&args[0])?.wrapping_div(int(&args[1])?))),
+        RemInt if int(&args[1])? != 0 => Expr::Lit(Lit::Int(int(&args[0])?.wrapping_rem(int(&args[1])?))),
+        NegateInt => Expr::Lit(Lit::Int(int(&args[0])?.wrapping_neg())),
+        EqInt => boolean(int(&args[0])? == int(&args[1])?),
+        LtInt => boolean(int(&args[0])? < int(&args[1])?),
+        LeInt => boolean(int(&args[0])? <= int(&args[1])?),
+        EqChar => boolean(chr(&args[0])? == chr(&args[1])?),
+        LtChar => boolean(chr(&args[0])? < chr(&args[1])?),
+        OrdChar => Expr::Lit(Lit::Int(chr(&args[0])? as i64)),
+        // "a" ++ ("b" ++ r)  ==>  "ab" ++ r ;  "a" ++ "b"  ==>  "ab" ;  "" ++ r  ==>  r
+        UnpackAppendCString => {
+            let Expr::Lit(Lit::Bytes(s1)) = &args[0] else { return None };
+            if s1.is_empty() {
+                return Some(args[1].clone());
+            }
+            let Expr::App(f, tail) = &args[1] else { return None };
+            let cat = |s2: &[u8]| Expr::Lit(Lit::Bytes([&s1[..], s2].concat().into()));
+            match (&**f, tail.as_slice()) {
+                (Expr::Builtin(UnpackCString), [Expr::Lit(Lit::Bytes(s2))]) => Expr::App(f.clone(), vec![cat(s2)]),
+                (Expr::Builtin(UnpackAppendCString), [Expr::Lit(Lit::Bytes(s2)), r]) => Expr::App(f.clone(), vec![cat(s2), r.clone()]),
+                _ => return None,
+            }
+        }
+        _ => return None,
+    })
+}
+
+/// A constructor applied to its fields, syntactically (arity not checked).
+fn con_app(e: &Expr) -> Option<(ConId, Vec<Expr>)> {
+    match e {
+        Expr::Con(c) => Some((*c, Vec::new())),
+        Expr::App(f, args) => match **f {
+            Expr::Con(c) => Some((c, args.clone())),
+            _ => None,
+        },
+        _ => None,
     }
 }

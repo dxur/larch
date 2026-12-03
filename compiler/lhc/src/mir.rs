@@ -225,7 +225,42 @@ fn reuse_in_expr(e: &mut Expr, known: &[(ConId, Vec<VarId>, VarId)]) {
     }
 }
 
+impl Stmt {
+    fn rewrite_exprs(&mut self, f: &impl Fn(&Expr) -> Option<Expr>) {
+        match self {
+            Stmt::Let(_, e, n) => {
+                e.rewrite(f);
+                n.rewrite_exprs(f);
+            }
+            Stmt::LetRec(bs, n) => {
+                bs.iter_mut().for_each(|(_, e)| e.rewrite(f));
+                n.rewrite_exprs(f);
+            }
+            Stmt::Effect { args, next, .. } => {
+                args.iter_mut().for_each(|a| a.rewrite(f));
+                next.rewrite_exprs(f);
+            }
+            Stmt::EffectDyn { prim, next, .. } => {
+                prim.rewrite(f);
+                next.rewrite_exprs(f);
+            }
+            Stmt::Case(e, _, alts) => {
+                e.rewrite(f);
+                alts.iter_mut().for_each(|a| a.body.rewrite_exprs(f));
+            }
+            Stmt::Jump(_, args) => args.iter_mut().for_each(|a| a.rewrite(f)),
+            Stmt::Return(e) | Stmt::Residual(e) => e.rewrite(f),
+        }
+    }
+}
+
 impl Mir {
+    pub fn rewrite_exprs(&mut self, f: &impl Fn(&Expr) -> Option<Expr>) {
+        for s in &mut self.states {
+            s.body.rewrite_exprs(f);
+        }
+    }
+
     pub fn reuse_cons(&mut self) {
         for s in &mut self.states {
             s.body.reuse_cons(&mut Vec::new());

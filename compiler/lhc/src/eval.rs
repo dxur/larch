@@ -503,6 +503,7 @@ impl Interp {
             args.push(match kind {
                 Kind::Str => Data::Str(self.string(t)?),
                 Kind::Handle => Data::Handle(self.boxed_int(t)?),
+                Kind::Char => Data::Char(self.char(t)?),
             });
         }
         Ok(args)
@@ -524,6 +525,7 @@ impl Interp {
             Data::Str(s) => self.string_value(&s),
             Data::StrList(xs) => self.list(xs.iter().map(|s| self.string_value(s)).collect(), None),
             Data::Handle(h) => con1(w.handle, Value::Int(h)),
+            Data::Char(c) => self.char_value(c),
             Data::Ok(d) => con1(w.ok, self.from_data(*d)),
             Data::Err(e) => con1(w.err, self.string_value(&e)),
         }

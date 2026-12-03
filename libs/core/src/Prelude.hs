@@ -202,8 +202,16 @@ stdin = Handle 0
 stdout = Handle 1
 stderr = Handle 2
 
+-- | Output streams a character at a time, so a string being written is
+-- never built: the compiler fuses the loop below with whatever produces it.
+-- The final empty 'Write' reports any failure.
 hPutStr :: Handle -> String -> IO (Result String ())
-hPutStr h s = Do (Write h s) Done
+hPutStr h s = hPutChars h s (Do (Write h []) Done)
+
+-- | Write the characters, then continue with @k@.
+hPutChars :: Handle -> String -> IO a -> IO a
+hPutChars _ [] k = k
+hPutChars h (c : cs) k = Do (PutChar h c) (\_ -> hPutChars h cs k)
 
 hGetLine :: Handle -> IO (Result String String)
 hGetLine h = Do (ReadLine h) Done
@@ -222,9 +230,9 @@ openAppend p = Do (OpenAppend p) Done
 
 -- | Output to the standard streams cannot usefully fail; errors are ignored.
 putStr, putStrLn, eputStr, eputStrLn :: String -> IO ()
-putStr s = Do (Write stdout s) (\_ -> Done ())
+putStr s = hPutChars stdout s (Done ())
 putStrLn s = putStr (s ++ "\n")
-eputStr s = Do (Write stderr s) (\_ -> Done ())
+eputStr s = hPutChars stderr s (Done ())
 eputStrLn s = eputStr (s ++ "\n")
 
 print :: Show a => a -> IO ()
