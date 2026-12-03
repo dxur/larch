@@ -30,6 +30,12 @@
 > [[bin]]                    # optional; binaries are auto-discovered
 > name = "tool"
 > path = "src/bin/tool.hs"
+
+A /virtual workspace/ is a @larch.toml@ with only a @[workspace]@ table. Its
+members share one @target/@ directory at the workspace root:
+
+> [workspace]
+> members = ["cli", "compiler/frontend"]
 -}
 module Larch.Manifest (
     Manifest (..),
@@ -41,6 +47,10 @@ module Larch.Manifest (
     loadManifestQuiet,
     peekPackageName,
     findProjectRoot,
+    Workspace (..),
+    loadWorkspace,
+    findWorkspace,
+    targetDir,
     validPackageName,
     editions,
 ) where
@@ -55,7 +65,7 @@ import Larch.Paths (findUpwards)
 import Larch.Term
 import Larch.Toml
 import Larch.Version
-import System.Directory (doesFileExist)
+import System.Directory (canonicalizePath, doesFileExist)
 import System.FilePath
 
 manifestName :: FilePath
@@ -119,6 +129,61 @@ findProjectRoot dir = do
         Just root -> pure root
         Nothing ->
             throwLarch ("could not find `" ++ manifestName ++ "` in `" ++ dir ++ "` or any parent directory")
+
+-- Workspaces -----------------------------------------------------------------
+
+-- | A virtual workspace: a manifest with @[workspace]@ and no @[package]@.
+data Workspace = Workspace
+    { wRoot :: FilePath
+    -- ^ canonical
+    , wMembers :: [FilePath]
+    -- ^ canonical package roots
+    }
+
+-- | The workspace whose manifest is in @dir@, if that manifest is one.
+loadWorkspace :: FilePath -> IO (Maybe Workspace)
+loadWorkspace dir = do
+    let f = dir </> manifestName
+    e <- doesFileExist f
+    if not e
+        then pure Nothing
+        else do
+            src <- readFile f
+            length src `seq` pure ()
+            t <- either (\err -> throwLarch ("failed to parse manifest at `" ++ f ++ "`\n\n" ++ err)) pure (parseToml f src)
+            case M.lookup "workspace" t of
+                Just w | not (M.member "package" t) -> do
+                    members <- either (\err -> throwLarch ("failed to parse manifest at `" ++ f ++ "`\n\n" ++ err)) pure (wsMembers w)
+                    root <- canonicalizePath dir
+                    paths <- forM members $ \m -> do
+                        ok <- doesFileExist (root </> m </> manifestName)
+                        unless ok $ throwLarch ("workspace member `" ++ m ++ "` has no " ++ manifestName ++ "\n\n  --> " ++ f)
+                        canonicalizePath (root </> m)
+                    pure (Just (Workspace root paths))
+                _ -> pure Nothing
+  where
+    wsMembers = \case
+        VTable w -> do
+            mapM_ (\k -> unless (k == "members") (Left ("unknown key `workspace." ++ k ++ "`"))) (M.keys w)
+            fromMaybe [] <$> optStrList "workspace.members" "members" w
+        v -> Left ("`workspace` must be a table, found " ++ typeName v)
+
+{- | The workspace a package (or workspace root) belongs to: the nearest
+enclosing workspace that lists it as a member.
+-}
+findWorkspace :: FilePath -> IO (Maybe Workspace)
+findWorkspace dir0 = do
+    root <- canonicalizePath dir0
+    let go dir = do
+            mw <- loadWorkspace dir
+            case mw of
+                Just w | root == wRoot w || root `elem` wMembers w -> pure (Just w)
+                _ -> let up = takeDirectory dir in if up == dir then pure Nothing else go up
+    go root
+
+-- | Build output directory: the workspace's @target/@, or the package's own.
+targetDir :: FilePath -> IO FilePath
+targetDir root = maybe (root </> "target") ((</> "target") . wRoot) <$> findWorkspace root
 
 loadManifest :: FilePath -> IO Manifest
 loadManifest = loadManifest' True
@@ -205,7 +270,7 @@ fromTable root top = do
             unused "" top ["package", "dependencies", "dev-dependencies", "build-dependencies", "build", "bin", "workspace", "profile"]
                 ++ unused "package." pkg ["name", "version", "edition", "description", "license", "authors", "repository", "homepage", "readme", "keywords", "categories"]
                 ++ unused "build." buildT ["extensions", "ghc-options", "c-sources", "include-dirs", "extra-libraries", "extra-lib-dirs", "cc-options"]
-                ++ ["`[workspace]` is not supported yet; ignoring it" | M.member "workspace" top]
+                ++ ["`[workspace]` next to `[package]` is not supported yet (only virtual workspaces); ignoring it" | M.member "workspace" top]
     pure
         ( Manifest
             { mRoot = root

@@ -1,2 +1,2 @@
-/target
-/hie.yaml
+target/
+hie.yaml

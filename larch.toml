@@ -1,21 +1,5 @@
-[package]
-name = "larch"
-version = "0.1.0"
-edition = "GHC2024"
-description = "Haskell's package manager and toolchain"
-license = "MIT"
-
-# larch only uses libraries bundled with GHC, so it can bootstrap itself
-# with nothing but a toolchain (see bootstrap.sh).
-[dependencies]
-bytestring = "0.12"
-containers = "0.7"
-directory = "1.3"
-filepath = "1.5"
-parsec = "3.1"
-process = "1.6"
-unix = "2.8"
-
-[build]
-# -rtsopts=ignoreAll: as a proxy, larch must pass +RTS ... through untouched.
-ghc-options = ["-Wall", "-rtsopts=ignoreAll"]
+# The larch project: the package manager (cli/) and lhc's GHC front end.
+# Rust crates (compiler/lhc, runtime/) are in the Cargo workspace (Cargo.toml).
+# Both build into the shared target/ directory.
+[workspace]
+members = ["cli", "compiler/frontend"]

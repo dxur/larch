@@ -23,7 +23,7 @@ n/ncurses/libtinfo6_6.4-4_amd64.deb:072d908f38f51090ca28ca5afa3b46b2957dc61fe350
 LARCH_HOME=${LARCH_HOME:-$HOME/.larch}
 DL=$LARCH_HOME/downloads
 STAGE0=$LARCH_HOME/tmp/bootstrap-stage0
-SRC=$(cd "$(dirname "$0")" && pwd)
+SRC=$(cd "$(dirname "$0")/cli" && pwd)
 
 say() { printf '\033[1;32m%12s\033[0m %s\n' "$1" "$2" >&2; }
 die() { printf '\033[1;31merror\033[0m: %s\n' "$1" >&2; exit 1; }
@@ -98,5 +98,5 @@ rm -f "$L0"
 
 say Rebuilding "larch with larch (stage1)"
 (cd "$SRC" && "$LARCH_HOME/bin/larch" build --release)
-"$SRC/target/release/larch" self install
+"$SRC/../target/release/larch" self install   # workspace members share the root target/
 say Done "larch $("$LARCH_HOME/bin/larch" --version | cut -d' ' -f2) is ready"

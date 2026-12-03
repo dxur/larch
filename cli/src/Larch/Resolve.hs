@@ -27,6 +27,7 @@ module Larch.Resolve (
     sourceLabel,
     isToolchain,
     lockName,
+    lockDir,
     latestRegistryVersion,
 ) where
 
@@ -133,6 +134,12 @@ data LockMode = UseLock | UnlockAll | Unlock [String]
 lockName :: FilePath
 lockName = "larch.lock"
 
+{- | Where a package's lock lives: workspace members share one lock at the
+workspace root (like Cargo); a lone package keeps its own.
+-}
+lockDir :: FilePath -> IO FilePath
+lockDir root = maybe root wRoot <$> findWorkspace root
+
 ------------------------------------------------------------------------------
 -- Lock file
 
@@ -158,7 +165,7 @@ data Lock = Lock
 
 readLock :: FilePath -> IO Lock
 readLock root = do
-    let f = root </> lockName
+    f <- (</> lockName) <$> lockDir root
     e <- doesFileExist f
     if not e
         then pure (Lock Nothing [])
@@ -603,8 +610,15 @@ readLockAndCheck tc root = do
         _ -> pure ()
     pure l
 
+{- | Write the lock for @g@. In a workspace the lock holds every member's
+graph: we replace only the part reachable from this member and keep the rest.
+-}
 writeLock :: FilePath -> String -> [LockEntry] -> Graph -> IO ()
 writeLock root ghcVer old g = do
+    ws <- findWorkspace root
+    others <- case ws of
+        Nothing -> pure []
+        Just w -> filter (/= nName (gRoot g)) . catMaybes <$> mapM peekPackageName (wMembers w)
     let nodes = gRoot g : [n | n <- M.elems (gNodes g), nSource n /= SRoot, not (isToolchain (nSource n))]
         ownDeps n = sort [d | d <- nDeps n ++ nDevDeps n, Just x <- [M.lookup d (gNodes g)], not (isToolchain (nSource x))]
         entry n =
@@ -615,7 +629,13 @@ writeLock root ghcVer old g = do
                 (case nSource n of SRegistry _ _ r -> Just r; _ -> Nothing)
                 (ownDeps n)
         new = map entry nodes
-        oldM = M.fromList [(leName e, e) | e <- old, leName e /= nName (gRoot g)]
+        newNames = map leName new
+        kept = [e | e <- old, leName e `elem` reachable old others, leName e `notElem` newNames]
+        final = case ws of
+            Nothing -> new
+            Just _ -> sortBy (comparing leName) (new ++ kept)
+        mine = reachable old [nName (gRoot g)]
+        oldM = M.fromList [(leName e, e) | e <- old, leName e /= nName (gRoot g), leName e `elem` mine]
         newM = M.fromList [(leName e, e) | e <- drop 1 new]
         added = M.elems (M.difference newM oldM)
         removed = M.elems (M.difference oldM newM)
@@ -627,10 +647,21 @@ writeLock root ghcVer old g = do
         status "Updating" (leName o ++ " v" ++ leVersion o ++ " -> v" ++ leVersion n ++ (if leVersion o == leVersion n then " (" ++ shortSrc n ++ ")" else ""))
     forM_ removed $ \e -> status "Removing" (leName e ++ " v" ++ leVersion e)
     oldGhc <- lGhc <$> readLock root
-    when (new /= old || oldGhc /= Just ghcVer) $
-        writeFile (root </> lockName) (renderLock (Lock (Just ghcVer) new))
+    dir <- lockDir root
+    when (final /= old || oldGhc /= Just ghcVer) $
+        writeFile (dir </> lockName) (renderLock (Lock (Just ghcVer) final))
   where
     shortSrc e = maybe "" (\s -> reverse (take 8 (reverse s))) (leSource e)
+
+-- | Names reachable from the given packages through locked dependencies.
+reachable :: [LockEntry] -> [String] -> [String]
+reachable es = go []
+  where
+    deps = M.fromList [(leName e, leDeps e) | e <- es]
+    go seen [] = seen
+    go seen (n : rest)
+        | n `elem` seen || not (M.member n deps) = go seen rest
+        | otherwise = go (n : seen) (M.findWithDefault [] n deps ++ rest)
 
 -- | Newest non-yanked version of a registry package (for @larch add@).
 latestRegistryVersion :: Maybe String -> String -> IO (Maybe Version)

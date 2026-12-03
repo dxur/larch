@@ -235,6 +235,21 @@ Caches follow cargo: `~/.larch/git/db` (bare mirrors), `~/.larch/git/checkouts`
 (one tree per commit), `~/.larch/registry/index`. git operations shell out to
 your `git`, so credentials and ssh config just work.
 
+## Workspaces
+
+A virtual workspace is a `larch.toml` with only a `[workspace]` table:
+
+```toml
+[workspace]
+members = ["cli", "compiler/frontend"]
+```
+
+Members share one `target/` and one `larch.lock` at the workspace root. From
+the root, `build`, `check`, `test`, `fmt`, `doc`, `tree` and `update` run for
+every member; `run`, `repl`, `add`, `remove` and `publish` run inside a
+member. Each member is still resolved on its own; the lock keeps every
+member's part of the graph.
+
 ## Toolchains (rustup model)
 
 ```
@@ -298,7 +313,9 @@ Example for VS Code (Haskell extension): set `haskell.serverExecutablePath` to
    cleanly.
 3. **More testing.** `prop_*` discovery once QuickCheck is available from the
    registry, output capturing, and parallel test runs.
-4. **Workspaces** using GHC's multiple home units, plus `larch install` and
-   `larch script` for single-file scripts with inline dependencies.
+4. **Workspaces, continued**: one resolution for the whole workspace, a root
+   package alongside `[workspace]`, and builds across members using GHC's
+   multiple home units; plus `larch install` and `larch script` for
+   single-file scripts with inline dependencies.
 5. **Wider support.** Toolchains served from a larch dist server instead of
    being assembled on the client, macOS and aarch64, and `larch publish`.

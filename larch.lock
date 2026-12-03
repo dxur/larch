@@ -8,3 +8,7 @@ ghc = "9.12.4"
 [[package]]
 name = "larch"
 version = "0.1.0"
+
+[[package]]
+name = "lhc-frontend"
+version = "0.1.0"

@@ -258,8 +258,8 @@ mkCtxAt prof mode root = do
             ( n
             , Unit node um layout (unitId node) ids [nName d | d <- depNodes, not (isToolchain (nSource d))] devIds local ann nat
             )
-    let target = root </> "target" </> profileDir prof
-        db = target </> "package.db"
+    target <- (</> profileDir prof) <$> targetDir root
+    let db = target </> "package.db"
     hasCache <- doesFileExist (db </> "package.cache")
     unless hasCache $ do
         createDirectoryIfMissing True db
@@ -896,7 +896,7 @@ replCmd which extra = do
 cleanCmd :: IO ()
 cleanCmd = do
     root <- getCurrentDirectory >>= findProjectRoot
-    let target = root </> "target"
+    target <- targetDir root
     exists <- doesDirectoryExist target
     when exists (removeDirectoryRecursive target)
     status "Removed" (if exists then "target directory" else "nothing to clean")
@@ -987,6 +987,7 @@ ideDeps file0 = do
     case mroot of
         Nothing -> pure []
         Just root -> do
-            let candidates = [root </> "larch-toolchain.toml", root </> lockName, root </> "Build.hs"]
+            lock <- (</> lockName) <$> lockDir root
+            let candidates = [root </> "larch-toolchain.toml", lock, root </> "Build.hs"]
             present <- filterM doesFileExist candidates
             pure ((root </> manifestName) : present)

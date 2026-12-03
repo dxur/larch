@@ -16,7 +16,7 @@ import Larch.Deps
 import Larch.Doc
 import Larch.Fmt
 import Larch.Git (GitRef (..))
-import Larch.Manifest (findProjectRoot, loadManifest)
+import Larch.Manifest (Workspace (..), findProjectRoot, loadManifest, loadWorkspace)
 import Larch.New
 import Larch.Proxy
 import Larch.Registry (publishCmd)
@@ -24,10 +24,10 @@ import Larch.Term
 import Larch.Test
 import Larch.Toolchain
 import Larch.Version (larchVersion)
-import System.Directory (getCurrentDirectory, makeAbsolute)
+import System.Directory (getCurrentDirectory, makeAbsolute, withCurrentDirectory)
 import System.Environment
 import System.Exit
-import System.FilePath (takeFileName)
+import System.FilePath (makeRelative, takeFileName)
 
 main :: IO ()
 main = do
@@ -99,20 +99,20 @@ larch argv = case argv of
             [p] -> pure p
             _ -> throwLarch "usage: larch init [path] [--lib] [--name <name>]"
         newProject True p (opt "--name" a) (if has "--lib" a then KLib else KBin)
-    "build" : rest -> parseArgs ["--release", "-r"] [] rest >>= buildCmd . profileOf
+    "build" : rest -> parseArgs ["--release", "-r"] [] rest >>= perMember . buildCmd . profileOf
     "b" : rest -> larch ("build" : rest)
-    "check" : rest -> parseArgs [] [] rest >> checkCmd
+    "check" : rest -> parseArgs [] [] rest >> perMember checkCmd
     "c" : rest -> larch ("check" : rest)
     "run" : rest -> do
         let (ours, theirs) = break (== "--") rest
         a <- parseArgs ["--release", "-r"] ["--bin"] ours
-        runCmd (profileOf a) (opt "--bin" a) (aPos a ++ drop 1 theirs)
+        onePackage (runCmd (profileOf a) (opt "--bin" a) (aPos a ++ drop 1 theirs))
     "r" : rest -> larch ("run" : rest)
     "clean" : rest -> parseArgs [] [] rest >> cleanCmd
     "test" : rest -> do
         let (ours, theirs) = break (== "--") rest
         a <- parseArgs ["--doc", "--no-run", "--release", "-r"] ["--test"] ours
-        testCmd
+        perMember . testCmd $
             TestOpts
                 { toSuite = opt "--test" a
                 , toDocOnly = has "--doc" a
@@ -124,16 +124,16 @@ larch argv = case argv of
     "fmt" : rest -> do
         let (ours, theirs) = break (== "--") rest
         a <- parseArgs ["--check"] [] ours
-        fmtCmd (has "--check" a) (drop 1 theirs)
+        perMember (fmtCmd (has "--check" a) (drop 1 theirs))
     "doc" : rest -> do
         a <- parseArgs ["--open", "--no-deps"] [] rest
-        docCmd (has "--open" a) (has "--no-deps" a)
+        perMember (docCmd (has "--open" a) (has "--no-deps" a))
     "d" : rest -> larch ("doc" : rest)
     "repl" : rest -> do
         let (ours, theirs) = break (== "--") rest
         a <- parseArgs [] ["--bin"] ours
-        replCmd (opt "--bin" a) (drop 1 theirs)
-    "add" : rest -> do
+        onePackage (replCmd (opt "--bin" a) (drop 1 theirs))
+    "add" : rest -> onePackage $ do
         a <- parseArgs ["--dev", "--build"] ["--path", "--git", "--branch", "--tag", "--rev", "--registry"] rest
         kind <- depKind a
         let ref = case (opt "--branch" a, opt "--tag" a, opt "--rev" a) of
@@ -152,15 +152,15 @@ larch argv = case argv of
                 AddRegistry _ -> mapM_ (\s -> addCmd kind (Just s) src) specs
                 _ | [s] <- specs -> addCmd kind (Just s) src
                 _ -> throwLarch "only one package can be added with `--path` or `--git`"
-    "remove" : rest -> do
+    "remove" : rest -> onePackage $ do
         a <- parseArgs ["--dev", "--build"] [] rest
         when (null (aPos a)) $ throwLarch "usage: larch remove <name>... [--dev | --build]"
         kind <- depKind a
         removeCmd kind (aPos a)
     "rm" : rest -> larch ("remove" : rest)
-    "update" : rest -> parseArgs [] [] rest >>= updateCmd . aPos
-    "tree" : rest -> parseArgs [] [] rest >> treeCmd
-    "publish" : rest -> do
+    "update" : rest -> parseArgs [] [] rest >>= perMember . updateCmd . aPos
+    "tree" : rest -> parseArgs [] [] rest >> perMember treeCmd
+    "publish" : rest -> onePackage $ do
         a <- parseArgs ["--allow-dirty"] ["--index", "--git"] rest
         idx <- maybe (throwLarch "usage: larch publish --index <local clone of the registry index> [--git <url>] [--allow-dirty]") pure (opt "--index" a)
         m <- getCurrentDirectory >>= findProjectRoot >>= loadManifest
@@ -172,6 +172,28 @@ larch argv = case argv of
     ["analyzer-deps", f] -> analyzerDeps f
     cmd : _ ->
         throwLarch ("no such command: `" ++ cmd ++ "`\n\nhelp: view all commands with `larch --help`")
+
+-- | At a virtual workspace root, run a per-package command in every member.
+perMember :: IO () -> IO ()
+perMember act = do
+    root <- getCurrentDirectory >>= findProjectRoot
+    loadWorkspace root >>= \case
+        Nothing -> act
+        Just w -> forM_ (wMembers w) (`withCurrentDirectory` act)
+
+-- | Commands about one package need to run inside a member.
+onePackage :: IO () -> IO ()
+onePackage act = do
+    root <- getCurrentDirectory >>= findProjectRoot
+    loadWorkspace root >>= \case
+        Nothing -> act
+        Just w ->
+            throwLarch
+                ( "this command needs a package, but `"
+                    ++ root
+                    ++ "` is a workspace root\n\nhelp: run it in a member: "
+                    ++ unwords (map (makeRelative root) (wMembers w))
+                )
 
 toolchainCmd :: [String] -> IO ()
 toolchainCmd argv = case argv of
@@ -223,7 +245,7 @@ toolchainCmd argv = case argv of
 
 componentCmd :: [String] -> IO ()
 componentCmd argv = case argv of
-    "add" : rest -> do
+    "add" : rest -> onePackage $ do
         a <- parseArgs [] ["--toolchain"] rest
         cwd <- getCurrentDirectory
         tc <- activeToolchain (opt "--toolchain" a) cwd
@@ -256,7 +278,7 @@ usage =
         , row "fmt" "Format the package with fourmolu (--check)"
         , row "doc, d" "Build HTML docs with haddock (--open, --no-deps)"
         , row "repl" "Start ghci with the package loaded (--bin <name>)"
-        , row "clean" "Remove the target directory"
+        , row "clean" "Remove the target directory (shared by a workspace)"
         , row "add <dep>" "Add a dependency (name[@ver], --path, --git, --dev, --build)"
         , row "remove <dep>" "Remove a dependency"
         , row "update [dep]" "Update locked dependencies to their newest versions"
@@ -265,6 +287,9 @@ usage =
         , row "toolchain" "Install and manage GHC toolchains"
         , row "component" "Add toolchain components (hls)"
         , row "self install" "Install larch and its proxies into ~/.larch/bin"
+        , ""
+        , "In a workspace root ([workspace] members = [...]), build/check/test/fmt/doc/tree/update"
+        , "run for every member; all members share the root target/."
         , ""
         , "Proxies in ~/.larch/bin: " ++ intercalate ", " proxyNames ++ ", larch-analyzer"
         , "See also: larch toolchain --help"
