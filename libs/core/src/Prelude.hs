@@ -793,9 +793,14 @@ unzip3 ts = (map (\(a, _, _) -> a) ts, map (\(_, b, _) -> b) ts, map (\(_, _, c)
 
 lines :: String -> [String]
 lines "" = []
-lines s = let (l, s') = break (== '\n') s in l : case s' of
-    [] -> []
-    _ : s'' -> lines s''
+-- Both halves of the cell are selectors on one pair (as in GHC's base), so a
+-- line that is never read to its end does not keep the rest of the input.
+lines s = cons (case break (== '\n') s of
+    (l, s') -> (l, case s' of
+        [] -> []
+        _ : s'' -> lines s''))
+  where
+    cons ~(h, t) = h : t
 
 unlines :: [String] -> String
 unlines [] = []

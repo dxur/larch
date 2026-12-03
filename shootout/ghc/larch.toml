@@ -1,0 +1,65 @@
+[package]
+name = "shootout-ghc"
+version = "0.1.0"
+edition = "GHC2024"
+description = "The shootout sources (../src/bin) built by GHC -O2, as <name>-ghc, for comparison with lhc"
+license = "MIT"
+
+[build]
+ghc-options = ["-O2"]
+
+[[bin]]
+name = "collatz-ghc"
+path = "../src/bin/collatz.hs"
+
+[[bin]]
+name = "csv-ghc"
+path = "../src/bin/csv.hs"
+
+[[bin]]
+name = "fib-ghc"
+path = "../src/bin/fib.hs"
+
+[[bin]]
+name = "grep-ghc"
+path = "../src/bin/grep.hs"
+
+[[bin]]
+name = "json-ghc"
+path = "../src/bin/json.hs"
+
+[[bin]]
+name = "mandel-ghc"
+path = "../src/bin/mandel.hs"
+
+[[bin]]
+name = "primes-ghc"
+path = "../src/bin/primes.hs"
+
+[[bin]]
+name = "queens-ghc"
+path = "../src/bin/queens.hs"
+
+[[bin]]
+name = "rot13-ghc"
+path = "../src/bin/rot13.hs"
+
+[[bin]]
+name = "trees-ghc"
+path = "../src/bin/trees.hs"
+
+[[bin]]
+name = "wc-ghc"
+path = "../src/bin/wc.hs"
+
+[[bin]]
+name = "wordfreq-ghc"
+path = "../src/bin/wordfreq.hs"
+
+[[bin]]
+name = "trees-shared-ghc"
+path = "../src/bin/trees-shared.hs"
+
+[[bin]]
+name = "bf-ghc"
+path = "../src/bin/bf.hs"

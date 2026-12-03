@@ -1,0 +1,6 @@
+[package]
+name = "shootout"
+version = "0.1.0"
+compiler = "lhc"
+description = "lhc vs GHC: programs valid under both lhc's core library and GHC's base (ghc/ builds the same sources with GHC)"
+license = "MIT"

@@ -119,6 +119,21 @@ itself, the same way it emits the arithmetic:
   bindings (`let xs = 1 : xs`), which are never freed; top-level values (CAFs)
   live for the whole run.
 
+* Long lists of characters made at run time (input, file contents, string
+  literals, long `show` results) are *packed*: a `PACK` object is a position
+  in a contiguous `BLOB` of elements (one byte each for Latin-1 text, four
+  otherwise) in front of an ordinary list. ASCII input keeps the buffer it
+  was read into, and literals point at their static bytes. Generated code
+  never looks inside a pack; to `@ev`/`@evo` it is lazy, like a thunk.
+  Consumed through its only reference, a pack advances in place and becomes
+  the tail of the new cell (inline in the generated code), so a list walked
+  once costs one recycled cell at a time, whatever its length. Forced while
+  shared, it unpacks its next 32 elements into cells followed by a pack over
+  the same blob: about what a plain list costs. `putStr` of a pack copies
+  the run out directly. Strings under 32 characters stay plain cells, since
+  walking a pack costs a cell per element anyway. Lists built by
+  accumulation become `ARRAY` buffers at compile time (`buffers.rs`).
+
 What remains at run time is a 32-bit count in each header (0 = static, never
 counted) for values that really are shared, and per-size free lists that the
 inline allocator takes from before bumping. `LHC_CHECK_RC=1 lhc build ...`
@@ -136,8 +151,18 @@ becomes a branch. A configuration equal to an earlier one up to free variables
 becomes a jump. Arguments stay static unless an ancestor on the current path
 has the same shape and the configuration did not shrink; then they are
 generalised into parameters so the loop folds (`countdown 3, 2, 1, ...` folds;
-comparing against the literal `"quit"` unrolls exactly 4 levels). Past the
-whistle's limits a step is left `residual`, run by the dynamic loop.
+comparing against the literal `"quit"` unrolls exactly 4 levels). Two limits
+keep specialisation finite when a loop walks run-time data (an interpreter
+over a program tree):
+
+* what a branch learns about a run-time value (`p = Br l i o r`) is
+  substituted into the rest of the path only while known structure nests at
+  most 2 deep; past that, only where the value is scrutinised again;
+* each *skeleton* (a configuration with all its calls' arguments abstracted)
+  gets 16 specialised states; after that every argument, constructors
+  included, becomes a parameter and the call folds into one generic state.
+
+Past the whistle's limits a step is left `residual`, run by the dynamic loop.
 
 `lhc mir FILE.hs` prints the result; `tests/examples.sh` checks that every
 example behaves identically at `-O0` (plain interpreter), `-O1` (simplifier)

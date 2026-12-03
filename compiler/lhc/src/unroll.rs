@@ -18,6 +18,13 @@
 //!   a jump to that state, passing the variables. Non-static arguments
 //!   (literals, computations) are abstracted into parameters first, so loops
 //!   fold instead of unrolling forever.
+//! * specialisation budget: configurations that differ only in the values of
+//!   their calls' arguments share a *skeleton*. Each skeleton gets a few
+//!   specialised states; past that, every argument (constructor structure
+//!   included) becomes a parameter, so the call folds into one generic
+//!   state. Without it an interpreter over run-time data (`exec prog pc
+//!   tape`) specialises on every combination of what it has learned about
+//!   that data and never folds.
 //! * whistle: past depth/size limits the configuration is left residual (run
 //!   by the dynamic loop), which is always correct.
 //!
@@ -42,11 +49,25 @@ const MAX_STATES: usize = 20_000;
 const KNOWN_SCOPE: usize = 400;
 /// How deep known calls nest inside a configuration's static arguments.
 const STATIC_NEST: usize = 2;
+/// Specialised states per skeleton before its arguments are all abstracted.
+const SPEC_BUDGET: usize = 16;
+
+/// How much of a configuration's arguments stays static.
+#[derive(Clone, Copy, PartialEq)]
+enum Abstract {
+    /// Literals and known structure stay static.
+    None,
+    /// Literals become parameters (an ancestor has the same shape).
+    Literals,
+    /// Every argument that is not a variable or a function becomes a
+    /// parameter (the skeleton's budget is spent).
+    All,
+}
 
 pub fn unroll(p: &mut Program) -> Mir {
     let info = simplify::info(p);
     let main = p.global("Main.main").expect("no Main.main");
-    let mut d = Driver { p, info, memo: HashMap::new(), states: Vec::new(), defs: HashMap::new(), uses: HashMap::new(), path: Vec::new() };
+    let mut d = Driver { p, info, memo: HashMap::new(), states: Vec::new(), defs: HashMap::new(), uses: HashMap::new(), path: Vec::new(), specs: HashMap::new() };
     d.states.push(None);
     let body = d.drive(Expr::Global(main), 0);
     d.states[0] = Some(State { params: Vec::new(), body });
@@ -71,6 +92,8 @@ struct Driver<'a> {
     uses: HashMap<VarId, usize>,
     /// Configurations being driven on the current path: (shape, measure).
     path: Vec<(String, usize)>,
+    /// States made per skeleton (see `SPEC_BUDGET`).
+    specs: HashMap<String, usize>,
 }
 
 impl Driver<'_> {
@@ -160,7 +183,7 @@ impl Driver<'_> {
                                 } else {
                                     Expr::App(Box::new(Expr::Con(c)), a.binds.iter().map(|v| Expr::Var(*v)).collect())
                                 };
-                                let mut m = HashMap::from([(b, value.clone())]);
+                                subst(&mut body, &HashMap::from([(b, value.clone())]));
                                 // What the variable is, for the rest of this
                                 // path. Only where the rest is small: every
                                 // alternative specialises its own copy of it,
@@ -168,9 +191,8 @@ impl Driver<'_> {
                                 // program) would be copied per outcome of
                                 // every test on the variable.
                                 if let Some(v) = scrut_var.filter(|_| path_size(&body) <= KNOWN_SCOPE) {
-                                    m.insert(v, value);
+                                    body = know(body, v, &value);
                                 }
-                                subst(&mut body, &m);
                             }
                         }
                         SAlt { pat: a.pat, binds: a.binds, body: self.drive(body, depth) }
@@ -300,11 +322,18 @@ impl Driver<'_> {
             let e = floated.into_iter().rev().fold(e, |acc, (x, r)| Expr::Let(x, Box::new(r), Box::new(acc)));
             return self.drive_simplified(e, depth);
         }
-        let shape = alpha_key(&self.normalize(e.clone(), &mut Vec::new(), true)).0;
+        let shape = alpha_key(&self.normalize(e.clone(), &mut Vec::new(), Abstract::Literals)).0;
+        let skeleton = alpha_key(&self.normalize(e.clone(), &mut Vec::new(), Abstract::All)).0;
         let size = measure(&e);
-        let general = self.path.iter().any(|(sh, m)| *sh == shape && size >= *m);
+        let level = if self.specs.get(&skeleton).copied().unwrap_or(0) >= SPEC_BUDGET {
+            Abstract::All
+        } else if self.path.iter().any(|(sh, m)| *sh == shape && size >= *m) {
+            Abstract::Literals
+        } else {
+            Abstract::None
+        };
         let mut lets = Vec::new();
-        let e = self.normalize(e, &mut lets, general);
+        let e = self.normalize(e, &mut lets, level);
         let (key, fvs) = alpha_key(&e);
         let stmt = if let Some(&s) = self.memo.get(&key) {
             Stmt::Jump(s, fvs.iter().map(|v| Expr::Var(*v)).collect())
@@ -314,6 +343,7 @@ impl Driver<'_> {
             let s = self.states.len() as StateId;
             self.states.push(None);
             self.memo.insert(key, s);
+            *self.specs.entry(skeleton).or_insert(0) += 1;
             if std::env::var_os("LHC_UNROLL_DEBUG").is_some() {
                 for v in &fvs {
                     if let Some(d) = self.defs.get(v) {
@@ -346,21 +376,23 @@ impl Driver<'_> {
 
     /// Abstract the non-static arguments of the head call into let-bound
     /// variables: they become state parameters, so loops can fold.
-    fn normalize(&mut self, e: Expr, lets: &mut Vec<(VarId, Expr)>, general: bool) -> Expr {
+    fn normalize(&mut self, e: Expr, lets: &mut Vec<(VarId, Expr)>, level: Abstract) -> Expr {
         match e {
             Expr::App(f, args) if matches!(*f, Expr::Global(_)) => {
-                let args = args.into_iter().map(|a| self.staticize(a, lets, 0, general)).collect();
+                let args = args.into_iter().map(|a| self.staticize(a, lets, 0, level)).collect();
                 Expr::App(f, args)
             }
             Expr::Case(s, b, alts) => {
-                let s = self.normalize(*s, lets, general);
+                let s = self.normalize(*s, lets, level);
                 Expr::Case(Box::new(s), b, alts)
             }
             e => e,
         }
     }
 
-    fn staticize(&mut self, a: Expr, lets: &mut Vec<(VarId, Expr)>, nest: usize, general: bool) -> Expr {
+    fn staticize(&mut self, a: Expr, lets: &mut Vec<(VarId, Expr)>, nest: usize, level: Abstract) -> Expr {
+        let general = level != Abstract::None;
+        let all = level == Abstract::All;
         let literal = |a: &Expr| match a {
             Expr::Lit(_) => true,
             Expr::App(f, args) => matches!(**f, Expr::Builtin(_)) && args.iter().all(|x| matches!(x, Expr::Lit(_))),
@@ -371,7 +403,8 @@ impl Driver<'_> {
             ref l if !general && literal(l) => a,
             // `lit ++ xs` is list structure like a cons: its tail stays static.
             Expr::App(f, args)
-                if nest < STATIC_NEST
+                if !all
+                    && nest < STATIC_NEST
                     && (matches!(*f, Expr::Con(_))
                         || matches!(*f, Expr::Global(g) if self.is_lam_global(g))
                         || (matches!(*f, Expr::Builtin(crate::builtins::Builtin::UnpackAppendCString)) && matches!(args[0], Expr::Lit(_)))) =>
@@ -387,7 +420,7 @@ impl Driver<'_> {
                     .map(|(i, x)| match x {
                         // A string literal is static data, never a parameter.
                         Expr::Lit(_) if matches!(*f, Expr::Builtin(_)) => x,
-                        x => self.staticize(x, lets, if lit_append && i == 1 { nest } else { nest + 1 }, general),
+                        x => self.staticize(x, lets, if lit_append && i == 1 { nest } else { nest + 1 }, level),
                     })
                     .collect();
                 Expr::App(f, args)
@@ -434,6 +467,61 @@ impl Driver<'_> {
             },
             e => e,
         }
+    }
+}
+
+/// Deepest nesting of constructor applications in `e`.
+fn con_depth(e: &Expr) -> usize {
+    match e {
+        Expr::App(f, xs) if matches!(**f, Expr::Con(_)) => 1 + xs.iter().map(con_depth).max().unwrap_or(0),
+        Expr::App(f, xs) => con_depth(f).max(xs.iter().map(con_depth).max().unwrap_or(0)),
+        Expr::Lam(_, b) => con_depth(b),
+        Expr::Let(_, r, b) => con_depth(r).max(con_depth(b)),
+        Expr::LetRec(bs, b) => bs.iter().map(|(_, r)| con_depth(r)).max().unwrap_or(0).max(con_depth(b)),
+        Expr::Case(s, _, alts) => con_depth(s).max(alts.iter().map(|a| con_depth(&a.body)).max().unwrap_or(0)),
+        _ => 0,
+    }
+}
+
+/// Deepest known structure a configuration keeps about run-time values.
+const MAX_KNOWN_NEST: usize = 2;
+
+/// The rest of a path, knowing that `v` is `value` (a constructor applied to
+/// its pattern's variables).
+///
+/// Substituting everywhere lets the knowledge flow into calls, so they
+/// specialise. But knowledge about a value found inside another known value
+/// (an interpreter walking a run-time tree: `p = Br l i o r`, then
+/// `r = Br l2 i2 o2 r2`, ...) would nest without bound: every step would be a
+/// new configuration and nothing would fold. Past `MAX_KNOWN_NEST` levels the
+/// value is only known where it is scrutinised, which is all that
+/// case-of-known-constructor needs.
+fn know(body: Expr, v: VarId, value: &Expr) -> Expr {
+    let before = con_depth(&body);
+    let mut all = body.clone();
+    subst(&mut all, &HashMap::from([(v, value.clone())]));
+    let after = con_depth(&all);
+    if after <= MAX_KNOWN_NEST || after <= before {
+        return all;
+    }
+    know_scrutinised(body, v, value)
+}
+
+fn know_scrutinised(e: Expr, v: VarId, value: &Expr) -> Expr {
+    let r = |e: Expr| know_scrutinised(e, v, value);
+    match e {
+        Expr::Case(s, b, alts) => {
+            let s = match *s {
+                Expr::Var(x) if x == v => value.clone(),
+                s => r(s),
+            };
+            Expr::Case(Box::new(s), b, alts.into_iter().map(|a| Alt { pat: a.pat, binds: a.binds, body: r(a.body) }).collect())
+        }
+        Expr::App(f, args) => Expr::App(Box::new(r(*f)), args.into_iter().map(r).collect()),
+        Expr::Lam(ps, b) => Expr::Lam(ps, Box::new(r(*b))),
+        Expr::Let(x, rhs, b) => Expr::Let(x, Box::new(r(*rhs)), Box::new(r(*b))),
+        Expr::LetRec(bs, b) => Expr::LetRec(bs.into_iter().map(|(x, rhs)| (x, r(rhs))).collect(), Box::new(r(*b))),
+        e => e,
     }
 }
 

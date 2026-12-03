@@ -29,7 +29,7 @@
 //! through the generated `apN` helpers. The unrolled program (MIR) is one
 //! function, `lhc_main`: a basic block per state.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 
 use lhc_rt_common::Prim;
@@ -53,6 +53,7 @@ pub fn generate(p: &Program, m: &Mir) -> String {
             _ => None,
         })
         .collect();
+    assert!(p.cons.len() as u64 <= layout::CON_ID + 1, "more constructors than a header holds");
     let strict::Analysis { sigs, state_eval, state_strict } = strict::analyze(p, &arity, m);
     let mut g = Gen {
         p,
@@ -69,7 +70,15 @@ pub fn generate(p: &Program, m: &Mir) -> String {
         state_eval,
         state_strict,
         stats: false,
+        selected: HashSet::new(),
+        ring: false,
     };
+    for gl in &p.globals {
+        selected_vars(&gl.body, &mut g.selected);
+    }
+    for st in &m.states {
+        st.body.exprs(&mut |e| selected_vars(e, &mut g.selected));
+    }
     g.prelude();
     for i in 0..p.globals.len() {
         g.global(i as GlobalId);
@@ -100,6 +109,11 @@ struct Gen<'a> {
     state_strict: Vec<Vec<bool>>,
     /// Built with `LHC_STATS=1`.
     stats: bool,
+    /// Variables some selector thunk (`selector`) selects from: their
+    /// thunks get a ring slot (`layout::RING`).
+    selected: HashSet<VarId>,
+    /// The thunk being built is bound to a variable in `selected`.
+    ring: bool,
 }
 
 /// How a variable is held.
@@ -337,6 +351,36 @@ pub fn immediate(v: i64) -> Option<String> {
     Some(format!("inttoptr (i64 {} to ptr)", t | 1))
 }
 
+/// Collect the variables that `case v of c .. -> x_i` selects from (see
+/// `Gen::selector`); over-approximate: a strict use costs only a word.
+fn selected_vars(e: &Expr, out: &mut HashSet<VarId>) {
+    match e {
+        Expr::App(h, xs) => {
+            selected_vars(h, out);
+            xs.iter().for_each(|x| selected_vars(x, out));
+        }
+        Expr::Lam(_, b) => selected_vars(b, out),
+        Expr::Let(_, r, b) => {
+            selected_vars(r, out);
+            selected_vars(b, out);
+        }
+        Expr::LetRec(bs, b) => {
+            bs.iter().for_each(|(_, r)| selected_vars(r, out));
+            selected_vars(b, out);
+        }
+        Expr::Case(s, _, alts) => {
+            if let (Expr::Var(v), [a]) = (&**s, &alts[..]) {
+                if matches!(a.pat, Pat::Con(_)) && matches!(a.body, Expr::Var(x) if a.binds.contains(&x)) {
+                    out.insert(*v);
+                }
+            }
+            selected_vars(s, out);
+            alts.iter().for_each(|a| selected_vars(&a.body, out));
+        }
+        _ => {}
+    }
+}
+
 fn fun_header(arity: usize, ncap: usize) -> u64 {
     header(layout::FUN, arity as u64 | (ncap as u64) << 8)
 }
@@ -344,11 +388,21 @@ fn fun_header(arity: usize, ncap: usize) -> u64 {
 /// Take the fields of an owned object that is no longer needed: if this was
 /// the last reference, free the cell and keep its references (dropping the
 /// `unused` ones); otherwise take new references to the `used` ones.
-fn take_cell(cell: &str, size: usize, used: &[String], unused: &[String], u: usize) -> String {
+///
+/// A constructor cell (`con`) may be bigger than its fields: its header says
+/// by how much (`layout::con_slack`).
+fn take_cell(cell: &str, size: usize, con: bool, used: &[String], unused: &[String], u: usize) -> String {
     let mut t = String::new();
     let _ = writeln!(t, "  %u{u}h = load i64, ptr {cell}\n  %u{u}r = lshr i64 %u{u}h, 32\n  %u{u}one = icmp eq i64 %u{u}r, 1");
     let _ = writeln!(t, "  br i1 %u{u}one, label %RcU{u}, label %RcS{u}\nRcU{u}:");
-    if size < SIZE_CLASSES {
+    if con && size < SIZE_CLASSES {
+        let _ = writeln!(
+            t,
+            "  %u{u}s0 = lshr i64 %u{u}h, {}\n  %u{u}s1 = and i64 %u{u}s0, {}\n  %u{u}sz = add i64 %u{u}s1, {size}\n  call void @freecell(ptr {cell}, i64 %u{u}sz)",
+            8 + layout::SLACK_SHIFT,
+            layout::MAX_SLACK
+        );
+    } else if size < SIZE_CLASSES {
         let _ = writeln!(t, "  call void @freecell(ptr {cell}, i64 {size})");
     }
     unused.iter().for_each(|p| t.push_str(&rc("drop", p)));
@@ -429,7 +483,7 @@ fn resolve(evs: &[Ev], live: &mut BTreeMap<VarId, String>, out: &mut HashMap<usi
                             if b_used {
                                 used.iter().for_each(|p| t.push_str(&rc("dup", p)));
                             } else if !a.binds.is_empty() {
-                                t.push_str(&take_cell(&a.w, 1 + a.binds.len(), &used, &unused, a.site));
+                                t.push_str(&take_cell(&a.w, 1 + a.binds.len(), true, &used, &unused, a.site));
                             } else {
                                 t.push_str(&rc("drop", &a.w));
                             }
@@ -712,7 +766,7 @@ impl Gen<'_> {
         }
         if kind == "lam" {
             let u = f.site_id();
-            f.body.push_str(&take_cell("%self", 2 + fvs.len(), &caps, &[], u));
+            f.body.push_str(&take_cell("%self", 2 + fvs.len(), false, &caps, &[], u));
         }
         let mut all: Vec<VarId> = ps.to_vec();
         all.extend(fvs);
@@ -796,12 +850,33 @@ impl Gen<'_> {
     }
 
     fn thunk(&mut self, f: &mut F, e: &Expr) -> String {
+        if let Some((t, i, c)) = self.selector(e) {
+            let tp = self.consume(f, t);
+            let o = f.t();
+            f.emit(&format!("{o} = call ptr @mksel(ptr {tp}, i64 {i}, i64 {}, i64 {c})", fresh(layout::SEL, i as u64)));
+            return o;
+        }
+        let ring = std::mem::take(&mut self.ring) as usize;
         let fvs = free_vars(e);
         let code = self.lift("thk", &[], e, &fvs);
-        let o = self.alloc(f, 2 + fvs.len(), header(layout::THUNK, fvs.len() as u64));
+        let o = self.alloc(f, 2 + fvs.len() + ring, header(layout::THUNK, fvs.len() as u64 | ring as u64 * layout::RING));
+        if ring == 1 {
+            self.store(f, &o, 2 + fvs.len(), "null");
+        }
         self.store(f, &o, 1, &code);
         self.capture(f, &o, &fvs);
         o
+    }
+
+    /// `case t of c x0 .. xn -> xi`, the thunk `let (.., xi, ..) = t` makes
+    /// for a lazy pattern: `(t, i, c)`. It is built as a selector
+    /// (`layout::SEL`), resolved as soon as `t` is evaluated.
+    fn selector(&self, e: &Expr) -> Option<(VarId, usize, ConId)> {
+        let Expr::Case(s, b, alts) = e else { return None };
+        let (Expr::Var(t), [alt]) = (&**s, &alts[..]) else { return None };
+        let (Pat::Con(c), Expr::Var(x)) = (&alt.pat, &alt.body) else { return None };
+        let i = alt.binds.iter().position(|y| y == x)?;
+        (x != b && *c != self.p.wired.char_box && i < self.con_arity(*c)).then_some((*t, i, *c))
     }
 
     fn capture(&mut self, f: &mut F, o: &str, fvs: &[VarId]) {
@@ -943,7 +1018,10 @@ impl Gen<'_> {
     fn bind_let(&mut self, f: &mut F, x: VarId, r: &Expr, demanded: bool) {
         let now = demanded || self.cheap(f, r);
         let val = if !now {
-            Val::P(self.delay(f, r), false)
+            self.ring = self.selected.contains(&x);
+            let p = self.delay(f, r);
+            self.ring = false;
+            Val::P(p, false)
         } else if matches!(r, Expr::App(h, xs) if matches!(**h, Expr::Builtin(b) if strict::int_result(b) && xs.len() == b.arity() as usize)) {
             Val::I(self.int_of(f, r, false).unwrap())
         } else {
@@ -1398,7 +1476,7 @@ impl Gen<'_> {
         let s = f.t();
         f.emit(&format!("{s} = lshr i64 {h}, 8"));
         let c = f.t();
-        f.emit(&format!("{c} = and i64 {s}, 16777215"));
+        f.emit(&format!("{c} = and i64 {s}, {}", layout::CON_ID));
         c
     }
 
@@ -1713,11 +1791,18 @@ declare ptr @rt_arr_push(ptr, ptr)
 declare void @rt_free(ptr)
 declare void @rt_check(ptr)
 declare void @rt_count(i64)
+declare void @rt_census_tick()
 declare ptr @rt_panic_cstr(ptr)
 declare ptr @rt_panic_list(ptr)
 declare ptr @rt_panic_bytes(ptr)
 declare ptr @rt_panic_nomatch()
 declare ptr @rt_unpack(ptr, ptr, i64)
+declare ptr @rt_pack_force(ptr)
+declare ptr @rt_pack_take(ptr)
+declare ptr @rt_sel(ptr, i64, i64)
+declare void @rt_sel_force(ptr)
+declare void @rt_sel_notify(ptr)
+declare i1 @rt_become(ptr, ptr)
 declare ptr @rt_show_int(i64)
 declare ptr @rt_chr(i64)
 declare ptr @rt_perform_dyn(ptr)
@@ -1846,7 +1931,7 @@ obj:
   %h = load i64, ptr %p
   %k = and i64 %h, 255
   %d = sub i64 %k, {thunk}
-  %lazy = icmp ult i64 %d, 2
+  %lazy = icmp ult i64 %d, {lazy}
   br i1 %lazy, label %slow, label %fast
 fast:
   ret ptr %p
@@ -1859,7 +1944,7 @@ define ptr @lhc_eval(ptr %p0) {{
 entry:
   br label %loop
 loop:
-  %p = phi ptr [ %p0, %entry ], [ %v, %ind ]
+  %p = phi ptr [ %p0, %entry ], [ %v, %ind ], [ %p, %sel ]
   %pi = ptrtoint ptr %p to i64
   %tag = and i64 %pi, 1
   %imm = icmp ne i64 %tag, 0
@@ -1867,20 +1952,38 @@ loop:
 obj:
   %h = load i64, ptr %p
   %k = and i64 %h, 255
-  switch i64 %k, label %done [ i64 {thunk}, label %thunk i64 {ind}, label %ind ]
+  switch i64 %k, label %done [ i64 {thunk}, label %thunk i64 {ind}, label %ind i64 {pack}, label %pack i64 {sel}, label %sel ]
 ind:
   %vp = getelementptr i64, ptr %p, i64 1
   %v = load ptr, ptr %vp
   br label %loop
+sel:
+  call void @rt_sel_force(ptr %p)
+  br label %loop
+pack:
+  %pc = call ptr @rt_pack_force(ptr %p)
+  ret ptr %pc
 thunk:
   %cp = getelementptr i64, ptr %p, i64 1
   %code = load ptr, ptr %cp
   %r = call tailcc ptr %code(ptr %p)
   %h2 = load i64, ptr %p
+  %bc = call i1 @becomes(ptr %p, i64 %h2, ptr %r)
+  br i1 %bc, label %became, label %indirect
+became:
+  ret ptr %p
+indirect:
   %hk = and i64 %h2, -256
   %hi = or i64 %hk, {ind}
   store i64 %hi, ptr %p
   store ptr %r, ptr %cp
+  %sf = and i64 %h2, {selected}
+  %sb = icmp ne i64 %sf, 0
+  br i1 %sb, label %notify, label %updated
+notify:
+  call void @rt_sel_notify(ptr %p)
+  br label %updated
+updated:
   ret ptr %r
 done:
   ret ptr %p
@@ -1899,12 +2002,150 @@ obj:
   %h = load i64, ptr %p
   %k = and i64 %h, 255
   %d = sub i64 %k, {thunk}
-  %lazy = icmp ult i64 %d, 2
+  %lazy = icmp ult i64 %d, {lazy}
   br i1 %lazy, label %slow, label %fast
 fast:
   ret ptr %p
 slow:
+  %isp = icmp eq i64 %k, {pack}
+  br i1 %isp, label %pk, label %gen
+pk:
+  %pr = call ptr @packtake(ptr %p)
+  ret ptr %pr
+gen:
   %r = call ptr @lhc_evo(ptr %p)
+  ret ptr %r
+}}
+
+; A thunk %p (header %h) just evaluated to %r: when %r is a constructor
+; held only here, and no selectors wait on %p, %p becomes a copy of it and %r
+; is freed, so no indirection stays behind (`rt_become`).
+define private i1 @becomes(ptr %p, i64 %h, ptr %r) alwaysinline {{
+entry:
+  %sf = and i64 %h, {selected}
+  %nosel = icmp eq i64 %sf, 0
+  %ri = ptrtoint ptr %r to i64
+  %rt = and i64 %ri, 1
+  %robj = icmp eq i64 %rt, 0
+  %go = and i1 %nosel, %robj
+  br i1 %go, label %obj, label %no
+obj:
+  %hr = load i64, ptr %r
+  %rk = and i64 %hr, 255
+  %rc = lshr i64 %hr, 32
+  %iscon = icmp eq i64 %rk, {con}
+  %uniq = icmp eq i64 %rc, 1
+  %both = and i1 %iscon, %uniq
+  br i1 %both, label %try, label %no
+try:
+  %ok = call i1 @rt_become(ptr %p, ptr %r)
+  ret i1 %ok
+no:
+  ret i1 false
+}}
+
+; A selector thunk (`layout::SEL`) for field %i of constructor %c of %t
+; (consumed). Inline when %t is a thunk with a ring slot (`layout::RING`):
+; the selector joins the ring there.
+define private ptr @mksel(ptr %t, i64 %i, i64 %hdr, i64 %c) alwaysinline {{
+entry:
+  %ti = ptrtoint ptr %t to i64
+  %tag = and i64 %ti, 1
+  %imm = icmp ne i64 %tag, 0
+  br i1 %imm, label %slow, label %obj
+obj:
+  %h = load i64, ptr %t
+  %k = and i64 %h, 255
+  %isth = icmp eq i64 %k, {thunk}
+  %rb = and i64 %h, {ring_bit}
+  %hasr = icmp ne i64 %rb, 0
+  %ok = and i1 %isth, %hasr
+  br i1 %ok, label %fast, label %slow
+fast:
+  %s = call ptr @alloc(i64 4)
+  store i64 %hdr, ptr %s
+  %s1 = getelementptr i64, ptr %s, i64 1
+  store ptr %t, ptr %s1
+  %s2 = getelementptr i64, ptr %s, i64 2
+  %s3 = getelementptr i64, ptr %s, i64 3
+  store i64 %c, ptr %s3
+  %pl = lshr i64 %h, 8
+  %nc = and i64 %pl, {lazy_payload}
+  %off = add i64 %nc, 2
+  %slot = getelementptr i64, ptr %t, i64 %off
+  %sf = and i64 %h, {selected}
+  %has = icmp ne i64 %sf, 0
+  br i1 %has, label %join, label %first
+first:
+  store ptr %s, ptr %s2
+  store ptr %s, ptr %slot
+  %h2 = or i64 %h, {selected}
+  store i64 %h2, ptr %t
+  ret ptr %s
+join:
+  %hd = load ptr, ptr %slot
+  %hn = getelementptr i64, ptr %hd, i64 2
+  %nx = load ptr, ptr %hn
+  store ptr %nx, ptr %s2
+  store ptr %s, ptr %hn
+  ret ptr %s
+slow:
+  %r = call ptr @rt_sel(ptr %t, i64 %i, i64 %c)
+  ret ptr %r
+}}
+
+; Consume a packed list (`layout::PACK`) through what may be its only
+; reference. The common case, inline: the pack is unique and not at its last
+; element, so it advances in place and becomes the tail of a new cell.
+define private ptr @packtake(ptr %p) alwaysinline {{
+entry:
+  %h = load i64, ptr %p
+  %rc = lshr i64 %h, 32
+  %one = icmp eq i64 %rc, 1
+  br i1 %one, label %u, label %slow
+u:
+  %posp = getelementptr i64, ptr %p, i64 1
+  %pos = load i64, ptr %posp
+  %endp = getelementptr i64, ptr %p, i64 2
+  %end = load i64, ptr %endp
+  %next = add i64 %pos, 1
+  %more = icmp ult i64 %next, %end
+  br i1 %more, label %fast, label %slow
+fast:
+  %bp = getelementptr i64, ptr %p, i64 3
+  %b = load ptr, ptr %bp
+  %bh = load i64, ptr %b
+  %bw = lshr i64 %bh, 8
+  %w = and i64 %bw, {width_mask}
+  %dp = getelementptr i64, ptr %b, i64 2
+  %data = load ptr, ptr %dp
+  %narrow = icmp eq i64 %w, {w1}
+  br i1 %narrow, label %w1, label %w4
+w1:
+  %c1p = getelementptr i8, ptr %data, i64 %pos
+  %c1b = load i8, ptr %c1p
+  %c1 = zext i8 %c1b to i64
+  br label %got
+w4:
+  %c4p = getelementptr i32, ptr %data, i64 %pos
+  %c4b = load i32, ptr %c4p
+  %c4 = zext i32 %c4b to i64
+  br label %got
+got:
+  %c = phi i64 [ %c1, %w1 ], [ %c4, %w4 ]
+  store i64 %next, ptr %posp
+  %cs = shl i64 %c, 1
+  %ci = or i64 %cs, 1
+  %head = inttoptr i64 %ci to ptr
+  %o = call ptr @alloc(i64 3)
+  store i64 {cons_hdr}, ptr %o
+  %hp = getelementptr i64, ptr %o, i64 1
+  store ptr %head, ptr %hp
+  %tp = getelementptr i64, ptr %o, i64 2
+  store ptr %p, ptr %tp
+  ret ptr %o
+slow:
+  %r = call ptr @rt_pack_take(ptr %p)
   ret ptr %r
 }}
 
@@ -1917,7 +2158,13 @@ entry:
 obj:
   %h = load i64, ptr %p
   %k = and i64 %h, 255
-  switch i64 %k, label %done [ i64 {thunk}, label %thunk i64 {ind}, label %ind ]
+  switch i64 %k, label %done [ i64 {thunk}, label %thunk i64 {ind}, label %ind i64 {pack}, label %pack i64 {sel}, label %sel ]
+pack:
+  %pc = call ptr @rt_pack_take(ptr %p)
+  ret ptr %pc
+sel:
+  call void @rt_sel_force(ptr %p)
+  br label %ind
 ind:
   %vp = getelementptr i64, ptr %p, i64 1
   %v = load ptr, ptr %vp
@@ -1935,8 +2182,11 @@ thunk:
   br i1 %one, label %free, label %share
 free:
   %pl = lshr i64 %h2, 8
-  %ncap = and i64 %pl, 16777215
-  %size = add i64 %ncap, 2
+  %ncap = and i64 %pl, {lazy_payload}
+  %rb = lshr i64 %pl, {ring_shift}
+  %ring = and i64 %rb, 1
+  %nw = add i64 %ncap, %ring
+  %size = add i64 %nw, 2
   %small = icmp ult i64 %size, 256
   br i1 %small, label %recycle, label %leak
 recycle:
@@ -1945,10 +2195,25 @@ recycle:
 leak:
   ret ptr %r
 share:
+  %bc = call i1 @becomes(ptr %p, i64 %h2, ptr %r)
+  br i1 %bc, label %became, label %indirect
+became:
+  ret ptr %p
+indirect:
   %hk = and i64 %h2, -256
   %hi = or i64 %hk, {ind}
   store i64 %hi, ptr %p
   store ptr %r, ptr %cp
+  %sf = and i64 %h2, {selected}
+  %sb = icmp ne i64 %sf, 0
+  br i1 %sb, label %notify, label %updated
+notify:
+  ; The selectors let go of `p`: this reference may now be the last.
+  call void @rt_sel_notify(ptr %p)
+  call void @dup(ptr %r)
+  call void @drop(ptr %p)
+  ret ptr %r
+updated:
   call void @dup(ptr %r)
   call void @decref(ptr %p)
   ret ptr %r
@@ -1999,19 +2264,33 @@ define ptr @lhc_apply_1(ptr %f, ptr %x1) {{
 ",
             thunk = layout::THUNK,
             ind = layout::IND,
+            pack = layout::PACK,
+            sel = layout::SEL,
+            selected = layout::SELECTED,
+            lazy_payload = layout::LAZY_PAYLOAD,
+            ring_shift = layout::RING.trailing_zeros(),
+            ring_bit = layout::RING << 8,
+            con = layout::CON,
+            lazy = layout::LAZY_KINDS,
+            width_mask = layout::blob::WIDTH,
+            w1 = layout::blob::W1,
+            cons_hdr = fresh(layout::CON, self.p.wired.cons as u64),
             int_hdr = fresh(layout::INT, 0),
         );
         // LHC_CHECK_RC=1: freed objects are poisoned instead of reused, every
         // reference operation checks for poison, and the number of objects
         // still live at exit is reported.
-        let check = std::env::var_os("LHC_CHECK_RC").is_some_and(|v| v == "1");
+        // LHC_CENSUS=1: checking and counting, and a census of the live heap
+        // at its peak (`rt_census_tick` in the native runtime).
+        let census = std::env::var_os("LHC_CENSUS").is_some_and(|v| v == "1");
+        let check = census || std::env::var_os("LHC_CHECK_RC").is_some_and(|v| v == "1");
         let _ = writeln!(self.data, "@lhc_check_rc = constant i8 {}", check as u8);
         if check {
             self.code = self
                 .code
                 .replace(
                     "define private void @freecell(ptr %p, i64 %n) alwaysinline {\n",
-                    "define private void @freecell(ptr %p, i64 %n) alwaysinline {\n  call void @rt_check(ptr %p)\n  store i64 238, ptr %p\n  call void @rt_count(i64 -1)\n  ret void\n",
+                    "define private void @freecell(ptr %p, i64 %n) alwaysinline {\n  call void @rt_check(ptr %p)\n  %pz = shl i64 %n, 8\n  %pv = or i64 %pz, 238\n  store i64 %pv, ptr %p\n  call void @rt_count(i64 -1)\n  ret void\n",
                 )
                 .replace("reuse:\n", "reuse:\n  call void @rt_count(i64 1)\n")
                 .replace("bump:\n", "bump:\n  call void @rt_count(i64 1)\n");
@@ -2025,7 +2304,7 @@ define ptr @lhc_apply_1(ptr %f, ptr %x1) {{
         // LHC_STATS=1: count what the memory manager and the evaluator do
         // (see `rt_stats` in the native runtime for the slots), printed at
         // exit. For measuring the compiler, not for shipping.
-        let stats = std::env::var_os("LHC_STATS").is_some_and(|v| v == "1");
+        let stats = census || std::env::var_os("LHC_STATS").is_some_and(|v| v == "1");
         let _ = writeln!(self.data, "@lhc_stats_on = constant i8 {}", stats as u8);
         let _ = writeln!(self.data, "@lhc_stats = global [{} x i64] zeroinitializer", layout::stats::LEN);
         if stats {
@@ -2061,11 +2340,22 @@ define private void @stat_alloc(i64 %n) alwaysinline {{
                 assert!(code.contains(head), "stats: no {head}");
                 *code = code.replace(head, &format!("{head}{call}"));
             };
+            // At the `obj:` block of the function `head` begins (checking mode
+            // may have put a prologue before its entry).
+            let at_obj = |code: &mut String, head: &str, call: &str| {
+                let start = code.find(head).unwrap_or_else(|| panic!("stats: no {head}"));
+                let obj = start + code[start..].find("obj:\n").expect("stats: no obj block") + "obj:\n".len();
+                code.insert_str(obj, call);
+            };
             entry(&mut self.code, "define private ptr @alloc(i64 %n) alwaysinline {\nentry:\n", "  call void @stat_alloc(i64 %n)\n");
+            if census {
+                // After the allocation's counters, before its memory is taken.
+                entry(&mut self.code, "define private void @stat_alloc(i64 %n) alwaysinline {\n", "  call void @rt_census_tick()\n");
+            }
             entry(&mut self.code, "define private void @freecell(ptr %p, i64 %n) alwaysinline {\n", &format!("  call void @stat(i64 {FREES}, i64 1)\n  call void @stat(i64 {FREED_WORDS}, i64 %n)\n"));
-            entry(&mut self.code, "define private void @dup(ptr %p) alwaysinline {\nentry:\n  %pi = ptrtoint ptr %p to i64\n  %tag = and i64 %pi, 1\n  %imm = icmp ne i64 %tag, 0\n  br i1 %imm, label %done, label %obj\nobj:\n", &format!("  call void @stat(i64 {DUPS}, i64 1)\n"));
-            entry(&mut self.code, "define private void @drop(ptr %p) alwaysinline {\nentry:\n  %pi = ptrtoint ptr %p to i64\n  %tag = and i64 %pi, 1\n  %imm = icmp ne i64 %tag, 0\n  br i1 %imm, label %done, label %obj\nobj:\n", &format!("  call void @stat(i64 {DROPS}, i64 1)\n"));
-            entry(&mut self.code, "define private void @decref(ptr %p) alwaysinline {\nentry:\n  %pi = ptrtoint ptr %p to i64\n  %tag = and i64 %pi, 1\n  %imm = icmp ne i64 %tag, 0\n  br i1 %imm, label %done, label %obj\nobj:\n", &format!("  call void @stat(i64 {DROPS}, i64 1)\n"));
+            at_obj(&mut self.code, "define private void @dup(ptr %p) alwaysinline {\n", &format!("  call void @stat(i64 {DUPS}, i64 1)\n"));
+            at_obj(&mut self.code, "define private void @drop(ptr %p) alwaysinline {\n", &format!("  call void @stat(i64 {DROPS}, i64 1)\n"));
+            at_obj(&mut self.code, "define private void @decref(ptr %p) alwaysinline {\n", &format!("  call void @stat(i64 {DROPS}, i64 1)\n"));
             self.code = self.code.replace("thunk:\n  %cp = getelementptr i64, ptr %p, i64 1\n", &format!("thunk:\n  call void @stat(i64 {FORCED}, i64 1)\n  %cp = getelementptr i64, ptr %p, i64 1\n"));
         }
         self.stats = stats;
@@ -2093,6 +2383,13 @@ define private void @stat_alloc(i64 %n) alwaysinline {{
         }
         let items: Vec<String> = table.iter().map(|x| format!("i64 {x}")).collect();
         let _ = writeln!(self.data, "@lhc_cons = constant [{} x i64] [{}]", cons::LEN, items.join(", "));
+        let mut names = Vec::new();
+        for (i, c) in self.p.cons.iter().enumerate() {
+            let n: String = c.name.bytes().map(|b| if b.is_ascii_graphic() && b != b'"' && b != b'\\' { (b as char).to_string() } else { format!("\\{b:02X}") }).collect();
+            let _ = writeln!(self.data, "@cname{i} = private unnamed_addr constant [{} x i8] c\"{n}\\00\"", c.name.len() + 1);
+            names.push(format!("ptr @cname{i}"));
+        }
+        let _ = writeln!(self.data, "@lhc_con_names = constant [{} x ptr] [{}]", names.len(), names.join(", "));
         let arities: Vec<String> = self.p.cons.iter().map(|c| format!("i32 {}", c.arity)).collect();
         let _ = writeln!(self.data, "@lhc_con_arity = constant [{} x i32] [{}]", arities.len(), arities.join(", "));
     }
@@ -2141,7 +2438,7 @@ define private void @stat_alloc(i64 %n) alwaysinline {{
                 // Take the function and arguments out of the PAP.
                 let mut taken = vec!["%fn".to_string()];
                 taken.extend(bs.iter().cloned());
-                let body = take_cell("%fv", 2 + m, &taken, &[], 1_000_000 + m);
+                let body = take_cell("%fv", 2 + m, false, &taken, &[], 1_000_000 + m);
                 s.push_str(&body.replace("%u", &format!("%pm{m}u")));
                 bs.extend(xs.iter().cloned());
                 let _ = writeln!(s, "  %pm{m}r = tail call tailcc ptr @ap{}(ptr %fn{})\n  ret ptr %pm{m}r", m + n, args(&bs));

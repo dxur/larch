@@ -3,4 +3,4 @@
 # Rust crates (compiler/lhc, runtime/common, runtime/native) are in the Cargo
 # workspace (Cargo.toml). Everything builds into the shared target/ directory.
 [workspace]
-members = ["cli", "compiler/frontend", "examples", "bench"]
+members = ["cli", "compiler/frontend", "examples", "bench", "shootout", "shootout/ghc"]
