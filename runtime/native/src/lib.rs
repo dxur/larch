@@ -31,6 +31,9 @@ unsafe extern "C" {
     static lhc_con_arity: [u32; 0];
     /// 1 when built with `LHC_CHECK_RC=1`.
     static lhc_check_rc: u8;
+    /// 1 when built with `LHC_STATS=1`, and the counters.
+    static lhc_stats_on: u8;
+    static mut lhc_stats: [i64; layout::stats::LEN];
     /// The heap: bump region and free lists (globals in generated code).
     static mut lhc_hp: Obj;
     static mut lhc_lim: Obj;
@@ -72,6 +75,13 @@ pub unsafe extern "C" fn rt_alloc(words: u64) -> Obj {
 
 unsafe fn alloc(words: usize) -> Obj {
     unsafe {
+        if lhc_stats_on != 0 {
+            use layout::stats::*;
+            let s = &mut *(&raw mut lhc_stats);
+            s[ALLOCS] += 1;
+            s[ALLOC_WORDS] += words as i64;
+            s[PEAK_WORDS] = s[PEAK_WORDS].max(s[ALLOC_WORDS] - s[FREED_WORDS]);
+        }
         if checking() {
             LIVE.fetch_add(1, Ordering::Relaxed);
             return rt_alloc(words as u64);
@@ -128,6 +138,8 @@ pub unsafe extern "C" fn rt_free(p: Obj) {
                     stack.push(c);
                 }
             }
+            stat(layout::stats::FREES, 1);
+            stat(layout::stats::FREED_WORDS, size as i64);
             if checking() {
                 *q = POISON;
                 LIVE.fetch_sub(1, Ordering::Relaxed);
@@ -158,6 +170,31 @@ unsafe fn drop_ref(p: Obj) {
             rt_free(p);
         }
     }
+}
+
+// Statistics (`LHC_STATS=1`) ------------------------------------------------
+
+fn stat(slot: usize, by: i64) {
+    unsafe {
+        if lhc_stats_on != 0 {
+            (*(&raw mut lhc_stats))[slot] += by;
+        }
+    }
+}
+
+fn print_stats() {
+    use layout::stats::*;
+    let s = unsafe { *(&raw const lhc_stats) };
+    let mb = |w: i64| w as f64 * 8.0 / 1e6;
+    eprintln!("lhc stats:");
+    eprintln!("  allocs        {:>14}  ({:.1} MB)", s[ALLOCS], mb(s[ALLOC_WORDS]));
+    eprintln!("  frees         {:>14}  ({:.1} MB)", s[FREES], mb(s[FREED_WORDS]));
+    eprintln!("  peak heap     {:>14.1} MB", mb(s[PEAK_WORDS]));
+    eprintln!("  dup           {:>14}", s[DUPS]);
+    eprintln!("  drop          {:>14}", s[DROPS]);
+    eprintln!("  thunks forced {:>14}", s[FORCED]);
+    eprintln!("  unknown calls {:>14}", s[UNKNOWN_CALLS]);
+    eprintln!("  dynamic steps {:>14}", s[DYNAMIC_STEPS]);
 }
 
 // Checking mode (`LHC_CHECK_RC=1`): poison instead of reuse, count objects.
@@ -309,6 +346,9 @@ fn die(msg: &str) -> ! {
         w.flush();
     }
     eprintln!("panic: {msg}");
+    if unsafe { lhc_stats_on } != 0 {
+        print_stats();
+    }
     std::process::exit(101)
 }
 
@@ -441,6 +481,7 @@ pub unsafe extern "C" fn rt_perform_dyn(p: Obj) -> Obj {
 pub unsafe extern "C" fn rt_run_dynamic(mut prog: Obj) {
     unsafe {
         loop {
+            stat(layout::stats::DYNAMIC_STEPS, 1);
             let v = lhc_evo(prog);
             match con_of(v) {
                 Some(c) if c == con_id(cons::DONE) => {
@@ -474,6 +515,9 @@ pub unsafe extern "C" fn rt_start(argc: i32, argv: *const *const c_char, main: e
         world().flush();
         if checking() {
             eprintln!("lhc: {} objects live at exit", LIVE.load(Ordering::Relaxed));
+        }
+        if unsafe { lhc_stats_on } != 0 {
+            print_stats();
         }
     });
     match t.map(|h| h.join()) {

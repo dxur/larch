@@ -84,3 +84,23 @@ pub mod cons {
     pub const PRIMS: usize = 12;
     pub const LEN: usize = PRIMS + 8;
 }
+
+/// Slots of the generated `lhc_stats` table (`LHC_STATS=1` builds).
+pub mod stats {
+    pub const ALLOCS: usize = 0;
+    pub const ALLOC_WORDS: usize = 1;
+    pub const FREES: usize = 2;
+    pub const FREED_WORDS: usize = 3;
+    /// Highest `ALLOC_WORDS - FREED_WORDS` seen at an allocation.
+    pub const PEAK_WORDS: usize = 4;
+    pub const DUPS: usize = 5;
+    /// `drop` and `decref`.
+    pub const DROPS: usize = 6;
+    /// Thunks whose code ran.
+    pub const FORCED: usize = 7;
+    /// Calls through the generic `apN` helpers.
+    pub const UNKNOWN_CALLS: usize = 8;
+    /// Steps of the dynamic loop (program steps not unrolled).
+    pub const DYNAMIC_STEPS: usize = 9;
+    pub const LEN: usize = 10;
+}

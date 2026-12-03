@@ -66,6 +66,7 @@ pub fn generate(p: &Program, m: &Mir) -> String {
         statics: HashMap::new(),
         arity,
         sigs,
+        stats: false,
     };
     g.prelude();
     for i in 0..p.globals.len() {
@@ -92,6 +93,8 @@ struct Gen<'a> {
     statics: HashMap<String, String>,
     arity: Vec<Option<usize>>,
     sigs: Vec<Option<Sig>>,
+    /// Built with `LHC_STATS=1`.
+    stats: bool,
 }
 
 /// How a variable is held.
@@ -1799,6 +1802,53 @@ define ptr @lhc_apply_1(ptr %f, ptr %x1) {{
                 self.code = self.code.replace(&head, &format!("{head}precheck:\n  call void @rt_check(ptr %p)\n  br label %entry\n"));
             }
         }
+        // LHC_STATS=1: count what the memory manager and the evaluator do
+        // (see `rt_stats` in the native runtime for the slots), printed at
+        // exit. For measuring the compiler, not for shipping.
+        let stats = std::env::var_os("LHC_STATS").is_some_and(|v| v == "1");
+        let _ = writeln!(self.data, "@lhc_stats_on = constant i8 {}", stats as u8);
+        let _ = writeln!(self.data, "@lhc_stats = global [{} x i64] zeroinitializer", layout::stats::LEN);
+        if stats {
+            use layout::stats::*;
+            let _ = write!(
+                self.code,
+                "define private void @stat(i64 %i, i64 %by) alwaysinline {{
+  %p = getelementptr [{len} x i64], ptr @lhc_stats, i64 0, i64 %i
+  %v = load i64, ptr %p
+  %w = add i64 %v, %by
+  store i64 %w, ptr %p
+  ret void
+}}
+define private void @stat_alloc(i64 %n) alwaysinline {{
+  call void @stat(i64 {ALLOCS}, i64 1)
+  call void @stat(i64 {ALLOC_WORDS}, i64 %n)
+  %ap = getelementptr [{len} x i64], ptr @lhc_stats, i64 0, i64 {ALLOC_WORDS}
+  %fp = getelementptr [{len} x i64], ptr @lhc_stats, i64 0, i64 {FREED_WORDS}
+  %pp = getelementptr [{len} x i64], ptr @lhc_stats, i64 0, i64 {PEAK_WORDS}
+  %a = load i64, ptr %ap
+  %f = load i64, ptr %fp
+  %live = sub i64 %a, %f
+  %peak = load i64, ptr %pp
+  %more = icmp sgt i64 %live, %peak
+  %np = select i1 %more, i64 %live, i64 %peak
+  store i64 %np, ptr %pp
+  ret void
+}}
+",
+                len = LEN
+            );
+            let entry = |code: &mut String, head: &str, call: &str| {
+                assert!(code.contains(head), "stats: no {head}");
+                *code = code.replace(head, &format!("{head}{call}"));
+            };
+            entry(&mut self.code, "define private ptr @alloc(i64 %n) alwaysinline {\nentry:\n", "  call void @stat_alloc(i64 %n)\n");
+            entry(&mut self.code, "define private void @freecell(ptr %p, i64 %n) alwaysinline {\n", &format!("  call void @stat(i64 {FREES}, i64 1)\n  call void @stat(i64 {FREED_WORDS}, i64 %n)\n"));
+            entry(&mut self.code, "define private void @dup(ptr %p) alwaysinline {\nentry:\n", &format!("  call void @stat(i64 {DUPS}, i64 1)\n"));
+            entry(&mut self.code, "define private void @drop(ptr %p) alwaysinline {\nentry:\n", &format!("  call void @stat(i64 {DROPS}, i64 1)\n"));
+            entry(&mut self.code, "define private void @decref(ptr %p) alwaysinline {\nentry:\n", &format!("  call void @stat(i64 {DROPS}, i64 1)\n"));
+            self.code = self.code.replace("thunk:\n  %cp = getelementptr i64, ptr %p, i64 1\n", &format!("thunk:\n  call void @stat(i64 {FORCED}, i64 1)\n  %cp = getelementptr i64, ptr %p, i64 1\n"));
+        }
+        self.stats = stats;
         let nonfun = self.cstring("applied a value that is not a function");
         for n in 1..=MAX_APPLY {
             self.apply_helper(n, &nonfun);
@@ -1832,7 +1882,8 @@ define ptr @lhc_apply_1(ptr %f, ptr %x1) {{
         let xs: Vec<String> = (1..=n).map(|i| format!("%x{i}")).collect();
         let mut s = String::new();
         let _ = writeln!(s, "define private tailcc ptr @ap{n}(ptr %f{}) {{", params(n, "x"));
-        let _ = writeln!(s, "entry:\n  %fv = call ptr @evo(ptr %f)\n  %h = load i64, ptr %fv\n  %k = and i64 %h, 255");
+        let count = if self.stats { format!("  call void @stat(i64 {}, i64 1)\n", layout::stats::UNKNOWN_CALLS) } else { String::new() };
+        let _ = writeln!(s, "entry:\n{count}  %fv = call ptr @evo(ptr %f)\n  %h = load i64, ptr %fv\n  %k = and i64 %h, 255");
         let pap = if n <= MAX_ARITY { format!(" i64 {}, label %pap", layout::PAP) } else { String::new() };
         let _ = writeln!(s, "  switch i64 %k, label %bad [ i64 {}, label %fun{pap} ]", layout::FUN);
         let _ = writeln!(s, "bad:\n  %e = call ptr @rt_panic_cstr(ptr {nonfun})\n  ret ptr %e");
