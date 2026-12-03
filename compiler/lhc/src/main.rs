@@ -1,0 +1,243 @@
+//! lhc: the larch Haskell compiler.
+//!
+//! M0 pipeline: lhc-frontend (GHC) writes erased Core as `.lhcir`; lhc lowers
+//! it and interprets `Main.main` through the runtime's step loop.
+
+mod builtins;
+mod closed;
+mod codegen;
+mod consteval;
+mod core;
+mod eval;
+mod fuse;
+mod ir;
+mod lift;
+mod mir;
+mod sexp;
+mod simplify;
+mod strict;
+mod unroll;
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+const USAGE: &str = "\
+usage: lhc run FILE.hs [-- ARGS...]      compile and run (--native: as a native binary)
+       lhc build FILE.hs [-o OUT]        compile to a native executable (--emit-llvm: keep OUT.ll)
+       lhc check FILE.hs                 compile only
+       lhc core FILE.hs                  print the optimised Core
+       lhc mir FILE.hs                   print the unrolled program
+       lhc ir FILE.hs -o OUT.lhcir       write the front end's IR
+       lhc exec FILE.lhcir [-- ARGS...]  run an IR file
+
+options: -O0 (no optimisation), -O1 (simplify only), default -O2 (simplify + unroll)
+
+env: LHC_FRONTEND (lhc-frontend binary), LHC_CORE (core library dir)";
+
+fn main() {
+    // The M0 interpreter recurses on the native stack; give it plenty.
+    let t = std::thread::Builder::new().stack_size(4 << 30).spawn(|| {
+        let code = match cli(std::env::args().skip(1).collect()) {
+            Ok(code) => code,
+            Err(e) => {
+                eprintln!("lhc: {e}");
+                1
+            }
+        };
+        // Exit without unwinding: dropping deep lazy structures is wasted work.
+        std::process::exit(code)
+    });
+    let _ = t.expect("spawn interpreter thread").join();
+    std::process::exit(101);
+}
+
+fn cli(args: Vec<String>) -> Result<i32, String> {
+    let (ours, prog_args) = match args.iter().position(|a| a == "--") {
+        Some(i) => (args[..i].to_vec(), args[i + 1..].to_vec()),
+        None => (args, Vec::new()),
+    };
+    let level = if ours.iter().any(|a| a == "-O0") {
+        0
+    } else if ours.iter().any(|a| a == "-O1") {
+        1
+    } else {
+        2
+    };
+    let opt = level > 0;
+    let native = ours.iter().any(|a| a == "--native");
+    let emit_llvm = ours.iter().any(|a| a == "--emit-llvm");
+    let ours: Vec<&str> =
+        ours.iter().map(String::as_str).filter(|a| !matches!(*a, "-O0" | "-O1" | "-O2" | "--native" | "--emit-llvm")).collect();
+    match ours.as_slice() {
+        ["run", file] if native => {
+            let exe = std::env::temp_dir().join(format!("lhc-{}", std::process::id()));
+            build(Path::new(file), &exe, false)?;
+            let status = Command::new(&exe).args(&prog_args).status().map_err(|e| e.to_string())?;
+            let _ = std::fs::remove_file(&exe);
+            Ok(status.code().unwrap_or(101))
+        }
+        ["build", file] => {
+            let out = Path::new(file).with_extension("");
+            build(Path::new(file), &out, emit_llvm).map(|_| 0)
+        }
+        ["build", file, "-o", out] => build(Path::new(file), Path::new(out), emit_llvm).map(|_| 0),
+        ["run", file] => {
+            let prog = compile(Path::new(file), opt)?;
+            Ok(if level >= 2 { run_unrolled(prog, prog_args) } else { run(prog, prog_args) })
+        }
+        ["mir", file] => {
+            let mut prog = compile(Path::new(file), opt)?;
+            let mut m = unroll::unroll(&mut prog);
+            if opt {
+                consteval::run(&mut prog, &mut m);
+            }
+            print!("{}", m.pretty(&prog));
+            Ok(0)
+        }
+        ["check", file] => compile(Path::new(file), opt).map(|_| 0),
+        ["core", file] => {
+            print!("{}", compile(Path::new(file), opt)?.pretty());
+            Ok(0)
+        }
+        ["ir", file, "-o", out] => frontend(Path::new(file), Path::new(out)).map(|_| 0),
+        ["exec", file] => {
+            let prog = load(Path::new(file), opt)?;
+            Ok(run(prog, prog_args))
+        }
+        _ => Err(USAGE.into()),
+    }
+}
+
+fn run(prog: core::Program, args: Vec<String>) -> i32 {
+    let mut interp = match eval::Interp::new(ir::from_core(&prog), "Main.main") {
+        Ok(i) => i,
+        Err(e) => {
+            eprintln!("lhc: {e}");
+            return 1;
+        }
+    };
+    lhc_rt::run(&mut interp, &mut lhc_rt::World::new(args))
+}
+
+/// Compile to a native executable: Core → MIR → LLVM IR → clang, linked
+/// with the native runtime.
+fn build(file: &Path, out: &Path, keep_ll: bool) -> Result<(), String> {
+    let mut prog = compile(file, true)?;
+    let mut m = unroll::unroll(&mut prog);
+    consteval::run(&mut prog, &mut m);
+    lift::lift(&mut prog, &mut m);
+    let ll = codegen::generate(&prog, &m);
+    let ll_path = out.with_extension("ll");
+    std::fs::write(&ll_path, ll).map_err(|e| format!("{}: {e}", ll_path.display()))?;
+    let rt = runtime_lib()?;
+    let status = Command::new("clang")
+        .args(["-O2", "-Wno-override-module", "-o"])
+        .arg(out)
+        .arg(&ll_path)
+        .arg(&rt)
+        .args(["-lgcc_s", "-lutil", "-lrt", "-lpthread", "-lm", "-ldl", "-lc"])
+        .status()
+        .map_err(|e| format!("running clang: {e}"))?;
+    if !keep_ll {
+        let _ = std::fs::remove_file(&ll_path);
+    }
+    if status.success() { Ok(()) } else { Err("clang failed".into()) }
+}
+
+/// liblhcrt.a, built by cargo next to this lhc binary.
+fn runtime_lib() -> Result<PathBuf, String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let lib = exe.parent().unwrap().join("liblhcrt.a");
+    if lib.exists() { Ok(lib) } else { Err(format!("{} not found: run `cargo build` at the repository root", lib.display())) }
+}
+
+fn run_unrolled(mut prog: core::Program, args: Vec<String>) -> i32 {
+    let m = unroll::unroll(&mut prog);
+    let interp = match eval::Interp::new(ir::from_core(&prog), "Main.main") {
+        Ok(i) => i,
+        Err(e) => {
+            eprintln!("lhc: {e}");
+            return 1;
+        }
+    };
+    let mut machine = eval::MirMachine::new(interp, ir::from_mir(&m));
+    lhc_rt::run(&mut machine, &mut lhc_rt::World::new(args))
+}
+
+fn compile(file: &Path, opt: bool) -> Result<core::Program, String> {
+    let out = std::env::temp_dir().join(format!("lhc-{}.lhcir", std::process::id()));
+    frontend(file, &out)?;
+    let prog = load(&out, opt);
+    let _ = std::fs::remove_file(&out);
+    prog
+}
+
+/// Parse, lower to Core, optimise, and keep only what `Main.main` needs.
+fn load(file: &Path, opt: bool) -> Result<core::Program, String> {
+    let src = std::fs::read(file).map_err(|e| format!("{}: {e}", file.display()))?;
+    let modules = sexp::parse_all(&src).map_err(|e| format!("{}: {e}", file.display()))?;
+    let errors = |what: &str, errs: Vec<String>| {
+        let mut msg = format!("{what}:");
+        for e in errs {
+            msg.push_str("\n  error: ");
+            msg.push_str(&e);
+        }
+        msg
+    };
+    let mut prog = core::lower(&modules).map_err(|e| errors("could not lower the program", e))?;
+    let main = prog.global("Main.main").ok_or("no `Main.main` to run")?;
+    prog.retain_reachable(&[main]);
+    if opt {
+        simplify::simplify(&mut prog);
+        // Evaluate what can be evaluated now, then let the simplifier use it.
+        if consteval::run_core(&mut prog) > 0 {
+            simplify::simplify(&mut prog);
+        }
+        // Fuse producer/consumer compositions into loops.
+        if fuse::fuse(&mut prog) > 0 {
+            simplify::simplify(&mut prog);
+        }
+        // Counting loops that sum polynomials become formulas.
+        if closed::run(&mut prog) > 0 {
+            simplify::simplify(&mut prog);
+        }
+        let main = prog.global("Main.main").unwrap();
+        prog.retain_reachable(&[main]);
+    }
+    let lint = prog.lint();
+    if !lint.is_empty() {
+        return Err(errors("internal error: Core lint failed", lint));
+    }
+    Ok(prog)
+}
+
+fn frontend(file: &Path, out: &Path) -> Result<(), String> {
+    let exe = frontend_exe()?;
+    let core = std::env::var_os("LHC_CORE").map(PathBuf::from).unwrap_or_else(|| repo().join("libs/core"));
+    let status = Command::new(&exe)
+        .arg("--core")
+        .arg(&core)
+        .arg("-o")
+        .arg(out)
+        .arg(file)
+        .status()
+        .map_err(|e| format!("running {}: {e}", exe.display()))?;
+    if status.success() { Ok(()) } else { Err(format!("{} failed to compile", file.display())) }
+}
+
+fn repo() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+fn frontend_exe() -> Result<PathBuf, String> {
+    if let Some(p) = std::env::var_os("LHC_FRONTEND") {
+        return Ok(PathBuf::from(p));
+    }
+    // Built by `larch build` into the workspace's shared target/.
+    let base = repo().join("target");
+    ["release", "debug"]
+        .iter()
+        .map(|p| base.join(p).join("lhc-frontend"))
+        .find(|p| p.exists())
+        .ok_or_else(|| "lhc-frontend not built: run `larch build` at the repository root (or set LHC_FRONTEND)".into())
+}

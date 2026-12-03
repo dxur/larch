@@ -1,0 +1,16 @@
+[package]
+name = "lhc-frontend"
+version = "0.1.0"
+edition = "GHC2024"
+description = "lhc's front end: GHC parses, typechecks and desugars; we dump erased Core"
+license = "MIT"
+
+[dependencies]
+bytestring = "0.12"
+directory = "1.3"
+filepath = "1.5"
+ghc = "9.12"
+process = "1.6"
+
+[build]
+ghc-options = ["-Wall"]

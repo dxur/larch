@@ -1,0 +1,12 @@
+[package]
+name = "lhcrt"
+description = "lhc's native runtime: allocation, primitives and the program entry point (linked into every compiled program)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["staticlib"]
+
+[dependencies]
+lhc-rt = { path = ".." }

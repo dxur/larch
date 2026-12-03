@@ -1,0 +1,11 @@
+[workspace]
+resolver = "3"
+members = ["compiler/lhc", "runtime", "runtime/native"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[profile.release]
+debug = 1

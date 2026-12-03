@@ -1,0 +1,6 @@
+[package]
+name = "lhc-rt"
+description = "The trusted lhc runtime: step loop, primitive table, panic boundary"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
