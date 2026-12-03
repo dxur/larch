@@ -47,9 +47,10 @@ pub fn unroll(p: &mut Program) -> Mir {
     d.states.push(None);
     let body = d.drive(Expr::Global(main), 0);
     d.states[0] = Some(State { params: Vec::new(), body });
+    let d_wired = d.p.wired.clone();
     let mut mir = Mir { states: d.states.into_iter().map(|s| s.expect("unfinished state")).collect(), entry: 0 };
     mir.inline_single_use();
-    mir.propagate_copies();
+    mir.propagate_copies(&d_wired);
     mir.reuse_cons();
     mir.drop_dead_lets();
     mir
@@ -359,8 +360,27 @@ impl Driver<'_> {
         match a {
             Expr::Var(_) | Expr::Global(_) | Expr::Con(_) | Expr::Builtin(_) | Expr::Erased | Expr::Lam(..) => a,
             ref l if !general && literal(l) => a,
-            Expr::App(f, args) if nest < STATIC_NEST && (matches!(*f, Expr::Con(_)) || matches!(*f, Expr::Global(g) if self.is_lam_global(g))) => {
-                let args = args.into_iter().map(|x| self.staticize(x, lets, nest + 1, general)).collect();
+            // `lit ++ xs` is list structure like a cons: its tail stays static.
+            Expr::App(f, args)
+                if nest < STATIC_NEST
+                    && (matches!(*f, Expr::Con(_))
+                        || matches!(*f, Expr::Global(g) if self.is_lam_global(g))
+                        || (matches!(*f, Expr::Builtin(crate::builtins::Builtin::UnpackAppendCString)) && matches!(args[0], Expr::Lit(_)))) =>
+            {
+                // A literal prefix does not nest: the producer behind it stays
+                // as known as the append itself. A chain of appends does nest,
+                // so an accumulating loop still generalises.
+                let lit_append = matches!(*f, Expr::Builtin(_))
+                    && !matches!(&args[1], Expr::App(g, _) if matches!(**g, Expr::Builtin(crate::builtins::Builtin::UnpackAppendCString)));
+                let args = args
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, x)| match x {
+                        // A string literal is static data, never a parameter.
+                        Expr::Lit(_) if matches!(*f, Expr::Builtin(_)) => x,
+                        x => self.staticize(x, lets, if lit_append && i == 1 { nest } else { nest + 1 }, general),
+                    })
+                    .collect();
                 Expr::App(f, args)
             }
             other => {

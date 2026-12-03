@@ -53,7 +53,7 @@ pub fn generate(p: &Program, m: &Mir) -> String {
             _ => None,
         })
         .collect();
-    let sigs = strict::analyze(p, &arity);
+    let strict::Analysis { sigs, state_eval, state_strict } = strict::analyze(p, &arity, m);
     let mut g = Gen {
         p,
         data: String::new(),
@@ -66,6 +66,8 @@ pub fn generate(p: &Program, m: &Mir) -> String {
         statics: HashMap::new(),
         arity,
         sigs,
+        state_eval,
+        state_strict,
         stats: false,
     };
     g.prelude();
@@ -93,6 +95,9 @@ struct Gen<'a> {
     statics: HashMap<String, String>,
     arity: Vec<Option<usize>>,
     sigs: Vec<Option<Sig>>,
+    /// Per state: parameters that arrive evaluated.
+    state_eval: Vec<Vec<bool>>,
+    state_strict: Vec<Vec<bool>>,
     /// Built with `LHC_STATS=1`.
     stats: bool,
 }
@@ -143,6 +148,8 @@ struct F {
     branches: Vec<(Scr, Vec<AltEv>)>,
     /// The prologue of each open alternative.
     alt_heads: Vec<AltEv>,
+    /// Variables the enclosing branches prove non-zero.
+    nz: Vec<VarId>,
 }
 
 /// Something done with an owned variable, recorded at a placeholder site.
@@ -197,6 +204,7 @@ impl F {
             seqs: vec![Vec::new()],
             branches: Vec::new(),
             alt_heads: Vec::new(),
+            nz: Vec::new(),
         }
     }
     fn site_id(&mut self) -> usize {
@@ -630,7 +638,7 @@ impl Gen<'_> {
                         f.env.insert(*v, Val::I(a));
                     } else {
                         ps_text.push(format!("ptr {a}"));
-                        f.env.insert(*v, Val::P(a, sig.strict[i]));
+                        f.env.insert(*v, Val::P(a, sig.evaluated(i)));
                     }
                 }
                 let kind = if sig.ret_int { Kind::Int } else { Kind::Ptr };
@@ -653,7 +661,7 @@ impl Gen<'_> {
                         let r = self.load_raw(&mut w, &v);
                         w.emit(&format!("call void @drop(ptr {a})"));
                         call_args.push(format!("i64 {r}"));
-                    } else if sig.strict[i] {
+                    } else if sig.evaluated(i) {
                         let v = w.t();
                         w.emit(&format!("{v} = call ptr @evo(ptr {a})"));
                         call_args.push(format!("ptr {v}"));
@@ -920,8 +928,34 @@ impl Gen<'_> {
                 let fields: Vec<String> = xs.iter().map(|x| self.delay(f, x)).collect();
                 self.alloc_con(f, c, &fields)
             }
+            Expr::App(h, _) if matches!(**h, Expr::Builtin(_)) && self.cheap(f, e) => self.value(f, e, false).unwrap(),
             _ => self.thunk(f, e),
         }
+    }
+
+    /// `e` is cheap and safe to compute now (see `strict::cheap`).
+    fn cheap(&self, f: &F, e: &Expr) -> bool {
+        strict::cheap(e, &|v| matches!(f.env.get(&v), Some(Val::I(_) | Val::P(_, true))), &|v| f.nz.contains(&v))
+    }
+
+    /// Bind `let x = r` (before `body`): computed now when cheap or when
+    /// `body` certainly demands it, else delayed.
+    fn bind_let(&mut self, f: &mut F, x: VarId, r: &Expr, demanded: bool) {
+        let now = demanded || self.cheap(f, r);
+        let val = if !now {
+            Val::P(self.delay(f, r), false)
+        } else if matches!(r, Expr::App(h, xs) if matches!(**h, Expr::Builtin(b) if strict::int_result(b) && xs.len() == b.arity() as usize)) {
+            Val::I(self.int_of(f, r, false).unwrap())
+        } else {
+            Val::P(self.value(f, r, false).unwrap(), true)
+        };
+        f.env.insert(x, val);
+        f.bind(&[x]);
+    }
+
+    /// The variable alternative `pat` proves non-zero, if any.
+    fn nonzero(&self, s: &Expr, pat: &Pat, pats: &[Pat]) -> Option<VarId> {
+        strict::nonzero(self.p, s, pat, pats)
     }
 
     /// Evaluate `e` to weak head normal form, as a pointer.
@@ -1060,7 +1094,7 @@ impl Gen<'_> {
             if sig.unboxed(i) {
                 let r = self.int_of(f, x, false).unwrap();
                 call_args.push(format!("i64 {r}"));
-            } else if sig.strict[i] {
+            } else if sig.evaluated(i) {
                 let v = self.value(f, x, false).unwrap();
                 call_args.push(format!("ptr {v}"));
             } else {
@@ -1113,9 +1147,8 @@ impl Gen<'_> {
     fn control(&mut self, f: &mut F, e: &Expr, tail: bool, kind: Kind) -> Option<String> {
         match e {
             Expr::Let(x, r, b) => {
-                let d = self.delay(f, r);
-                f.env.insert(*x, Val::P(d, false));
-                f.bind(&[*x]);
+                let demanded = strict::demand(b, &self.sigs).is_some_and(|d| d.contains(x));
+                self.bind_let(f, *x, r, demanded);
                 self.result(f, b, tail, kind)
             }
             Expr::LetRec(bs, b) => {
@@ -1132,12 +1165,18 @@ impl Gen<'_> {
                 };
                 let (labels, scr) = self.scrutinize(f, s, *b, alts);
                 f.branch_begin(scr);
+                let pats: Vec<Pat> = alts.iter().map(|a| a.pat.clone()).collect();
                 for (a, l) in alts.iter().zip(&labels) {
                     f.start(l);
                     self.prologue(f, *b, &a.pat, &a.binds);
+                    let nz = self.nonzero(s, &a.pat, &pats);
+                    f.nz.extend(nz);
                     if let Some(r) = self.result(f, &a.body, tail, kind) {
                         f.emit(&format!("store {} {r}, ptr {}", kind.ty(), slot.as_ref().unwrap()));
                         f.emit(&format!("br label %{}", join.as_ref().unwrap()));
+                    }
+                    if nz.is_some() {
+                        f.nz.pop();
                     }
                     f.alt_end();
                 }
@@ -1494,6 +1533,43 @@ impl Gen<'_> {
                 f.emit(&format!("{r} = call ptr @rt_unpack(ptr {lit}, ptr {tail_list}, i64 {})", (b == UnpackCStringUtf8) as u8));
                 R::Ptr(r)
             }
+            // Buffers: `[hdr, len, cap, data]` (see `layout::ARRAY`).
+            ArrNew => {
+                let hint = self.int_of(f, &xs[0], false).unwrap();
+                let r = f.t();
+                f.emit(&format!("{r} = call ptr @rt_arr_new(i64 {hint})"));
+                R::Ptr(r)
+            }
+            ArrPush => {
+                let a = self.value(f, &xs[0], false).unwrap();
+                let x = self.delay(f, &xs[1]);
+                let r = f.t();
+                f.emit(&format!("{r} = call ptr @rt_arr_push(ptr {a}, ptr {x})"));
+                R::Ptr(r)
+            }
+            ArrLen => {
+                let (a, rel) = self.inspect(f, &xs[0]);
+                let p = f.t();
+                f.emit(&format!("{p} = getelementptr i64, ptr {a}, i64 1"));
+                let n = f.t();
+                f.emit(&format!("{n} = load i64, ptr {p}"));
+                self.release(f, rel);
+                R::Int(n)
+            }
+            ArrAt => {
+                let (a, rel) = self.inspect(f, &xs[0]);
+                let i = self.int_of(f, &xs[1], false).unwrap();
+                let data = self.load(f, &a, 3);
+                let p = f.t();
+                f.emit(&format!("{p} = getelementptr ptr, ptr {data}, i64 {i}"));
+                let x = f.t();
+                f.emit(&format!("{x} = load ptr, ptr {p}"));
+                f.body.push_str(&rc("dup", &x));
+                self.release(f, rel);
+                let v = f.t();
+                f.emit(&format!("{v} = call ptr @evo(ptr {x})"));
+                R::Ptr(v)
+            }
             UnpackFoldrCString => {
                 let m = self.cstring("unpackFoldrCString# is not supported by the native backend yet");
                 let r = f.t();
@@ -1522,10 +1598,10 @@ impl Gen<'_> {
         for (i, st) in m.states.iter().enumerate() {
             f.region();
             f.start(&format!("S{i}"));
-            for p in &st.params {
+            for (j, p) in st.params.iter().enumerate() {
                 let x = f.t();
                 f.emit(&format!("{x} = load ptr, ptr %s{p}"));
-                f.env.insert(*p, Val::P(x, false));
+                f.env.insert(*p, Val::P(x, self.state_eval[i][j]));
             }
             f.bind(&st.params);
             self.stmt(&mut f, &st.body, m);
@@ -1537,9 +1613,8 @@ impl Gen<'_> {
     fn stmt(&mut self, f: &mut F, s: &Stmt, m: &Mir) {
         match s {
             Stmt::Let(x, e, n) => {
-                let d = self.delay(f, e);
-                f.env.insert(*x, Val::P(d, false));
-                f.bind(&[*x]);
+                let demanded = strict::stmt_demand(n, &self.sigs, &self.state_strict).contains(x);
+                self.bind_let(f, *x, e, demanded);
                 self.stmt(f, n, m);
             }
             Stmt::LetRec(bs, n) => {
@@ -1547,7 +1622,16 @@ impl Gen<'_> {
                 self.stmt(f, n, m);
             }
             Stmt::Effect { result, prim, args: xs, next } => {
-                let a: Vec<String> = xs.iter().map(|x| format!("ptr {}", self.delay(f, x))).collect();
+                if let (Prim::PutChar, Some(h)) = (prim, xs.first().and_then(|h| self.static_handle(h))) {
+                    let c = self.char_of(f, &xs[1]);
+                    f.emit(&format!("call void @rt_put_char_raw(i64 {h}, i64 {c})"));
+                    let u = self.con_value(self.p.wired.unit);
+                    f.env.insert(*result, Val::P(u, true));
+                    f.bind(&[*result]);
+                    return self.stmt(f, next, m);
+                }
+                // Primitives evaluate their arguments as they start.
+                let a: Vec<String> = xs.iter().map(|x| format!("ptr {}", self.value(f, x, false).unwrap())).collect();
                 let name = prim.symbol();
                 let r = f.t();
                 f.emit(&format!("{r} = call ptr @rt_prim_{name}({})", a.join(", ")));
@@ -1568,16 +1652,23 @@ impl Gen<'_> {
                     alts.iter().map(|a| Alt { pat: a.pat.clone(), binds: a.binds.clone(), body: Expr::Erased }).collect();
                 let (labels, scr) = self.scrutinize(f, e, *b, &core_alts);
                 f.branch_begin(scr);
+                let pats: Vec<Pat> = alts.iter().map(|a| a.pat.clone()).collect();
                 for (a, l) in alts.iter().zip(&labels) {
                     f.start(l);
                     self.prologue(f, *b, &a.pat, &a.binds);
+                    let nz = self.nonzero(e, &a.pat, &pats);
+                    f.nz.extend(nz);
                     self.stmt(f, &a.body, m);
+                    if nz.is_some() {
+                        f.nz.pop();
+                    }
                     f.alt_end();
                 }
                 f.branch_end();
             }
             Stmt::Jump(t, xs) => {
-                let vals: Vec<String> = xs.iter().map(|x| self.delay(f, x)).collect();
+                let ev = self.state_eval[*t as usize].clone();
+                let vals: Vec<String> = xs.iter().zip(ev).map(|(x, e)| if e { self.value(f, x, false).unwrap() } else { self.delay(f, x) }).collect();
                 for (p, v) in m.states[*t as usize].params.iter().zip(&vals) {
                     f.emit(&format!("store ptr {v}, ptr %s{p}"));
                 }
@@ -1592,6 +1683,21 @@ impl Gen<'_> {
         }
     }
 
+    /// A handle known at compile time (`Handle 1`, or a CAF bound to it).
+    fn static_handle(&self, e: &Expr) -> Option<i64> {
+        let e = match e {
+            Expr::Global(g) if self.arity[*g as usize].is_none() => &self.p.globals[*g as usize].body,
+            e => e,
+        };
+        match e {
+            Expr::App(h, xs) if matches!(**h, Expr::Con(c) if c == self.p.wired.handle) => match xs.as_slice() {
+                [Expr::Lit(Lit::Int(n))] => Some(*n),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     // Fixed parts ----------------------------------------------------------
 
     fn prelude(&mut self) {
@@ -1601,6 +1707,9 @@ impl Gen<'_> {
         }
         self.code.push_str(
             "declare ptr @rt_alloc(i64)
+declare void @rt_put_char_raw(i64, i64)
+declare ptr @rt_arr_new(i64)
+declare ptr @rt_arr_push(ptr, ptr)
 declare void @rt_free(ptr)
 declare void @rt_check(ptr)
 declare void @rt_count(i64)

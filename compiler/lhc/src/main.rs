@@ -3,6 +3,7 @@
 //! M0 pipeline: lhc-frontend (GHC) writes erased Core as `.lhcir`; lhc lowers
 //! it and interprets `Main.main` through the runtime's step loop.
 
+mod buffers;
 mod builtins;
 mod closed;
 mod codegen;
@@ -38,6 +39,7 @@ options: -O0 (no optimisation), -O1 (simplify only), default -O2 (simplify + unr
 env: LHC_FRONTEND (lhc-frontend binary), LHC_CORE (core library dir)
 debug: LHC_PASSES=1 (size after each pass), LHC_FUSE_DEBUG=1 (fusion sites),
        LHC_UNROLL_DEBUG=1 (residuals and run-time cases left by the unroller),
+       LHC_EVAL_DEBUG=1 (which state parameters arrive evaluated),
        LHC_STATS=1 (build with heap/refcount/residue counters)";
 
 fn main() {
@@ -262,6 +264,12 @@ fn load(file: &Path, opt: bool) -> Result<core::Program, String> {
         // Counting loops that sum polynomials become formulas.
         if closed::run(&mut prog) > 0 {
             simplify::simplify(&mut prog);
+        }
+        // Lists built by accumulation and then walked become buffers.
+        if buffers::run(&mut prog) > 0 {
+            size(&prog, "buffers");
+            simplify::simplify(&mut prog);
+            size(&prog, "simplify");
         }
         let main = prog.global("Main.main").unwrap();
         prog.retain_reachable(&[main]);

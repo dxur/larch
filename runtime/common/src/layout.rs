@@ -24,6 +24,9 @@
 //! CHAR   [hdr, i64 code point]           (unused: chars are immediates)
 //! BYTES  [hdr(len), ptr]                  a byte-array literal (always static)
 //! DOUBLE [hdr, f64 bits]
+//! ARRAY  [hdr, len, cap, data]            a list built into a buffer: data
+//!                                         points to `cap` words (malloc'd),
+//!                                         the first `len` of them values
 //! ```
 //!
 //! A thunk is the design's write-once cell: `THUNK` (pending code + captured
@@ -44,6 +47,7 @@ pub const INT: u64 = 5;
 pub const CHAR: u64 = 6;
 pub const BYTES: u64 = 7;
 pub const DOUBLE: u64 = 8;
+pub const ARRAY: u64 = 9;
 
 /// One reference, in header units.
 pub const RC_ONE: u64 = 1 << 32;

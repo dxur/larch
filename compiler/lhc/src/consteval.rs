@@ -38,6 +38,9 @@ pub fn run(p: &mut Program, m: &mut Mir) -> usize {
         cx.stmt(&mut st.body);
         cx.env.clear();
     }
+    if cx.folded > 0 {
+        m.propagate_copies(&p.wired);
+    }
     cx.folded
 }
 

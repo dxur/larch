@@ -29,6 +29,8 @@ pub enum Value {
     Str(Rc<[u8]>),
     Con(ConId, Rc<[Thunk]>),
     Fun(Rc<Pap>),
+    /// A list built into a buffer (`ArrNew`/`ArrPush`).
+    Arr(Rc<Vec<Thunk>>),
     Erased,
 }
 
@@ -150,7 +152,7 @@ impl Interp {
             Value::Double(d) => C::Lit(Lit::Double(d)),
             Value::Str(s) => C::Lit(Lit::Bytes(s)),
             Value::Erased => C::Erased,
-            Value::Fun(_) => return None,
+            Value::Fun(_) | Value::Arr(_) => return None,
             Value::Con(c, fields) if fields.is_empty() => C::Con(c),
             Value::Con(c, fields) => {
                 let mut xs = Vec::with_capacity(fields.len());
@@ -374,6 +376,22 @@ impl Interp {
                 let bytes = self.addr(&a[0])?;
                 self.list(bytes.iter().map(|&b| self.char_value(b as char)).collect(), Some(a[1].clone()))
             }
+            ArrNew => Value::Arr(Rc::new(Vec::new())),
+            ArrPush => {
+                let Value::Arr(mut v) = self.force(&a[0])? else { return panic("arrPush: not a buffer") };
+                Rc::make_mut(&mut v).push(a[1].clone());
+                Value::Arr(v)
+            }
+            ArrLen => match self.force(&a[0])? {
+                Value::Arr(v) => Value::Int(v.len() as i64),
+                _ => return panic("arrLen: not a buffer"),
+            },
+            ArrAt => {
+                let Value::Arr(v) = self.force(&a[0])? else { return panic("arrAt: not a buffer") };
+                let i = self.int(&a[1])?;
+                let Some(t) = usize::try_from(i).ok().and_then(|i| v.get(i)).cloned() else { return panic("arrAt: index out of range") };
+                self.force(&t)?
+            }
             UnpackFoldrCString => {
                 let bytes = self.addr(&a[0])?;
                 let f = self.force(&a[1])?;
@@ -465,6 +483,7 @@ impl Interp {
             Value::Str(_) => "string literal".into(),
             Value::Con(c, _) => format!("constructor {}", self.prog.cons[*c as usize].name),
             Value::Fun(_) => "function".into(),
+            Value::Arr(_) => "buffer".into(),
             Value::Erased => "erased value".into(),
         }
     }

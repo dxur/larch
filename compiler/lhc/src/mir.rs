@@ -6,7 +6,7 @@
 
 use lhc_rt_common::Prim;
 
-use crate::core::{ConId, Expr, Pat, Program, VarId};
+use crate::core::{ConId, Expr, Lit, Pat, Program, VarId, Wired};
 
 pub type StateId = u32;
 
@@ -44,6 +44,34 @@ pub struct Mir {
 }
 
 impl Stmt {
+    /// Visit every expression in the statement tree.
+    pub fn exprs(&self, f: &mut dyn FnMut(&Expr)) {
+        match self {
+            Stmt::Let(_, e, n) => {
+                f(e);
+                n.exprs(f);
+            }
+            Stmt::LetRec(bs, n) => {
+                bs.iter().for_each(|(_, e)| f(e));
+                n.exprs(f);
+            }
+            Stmt::Effect { args, next, .. } => {
+                args.iter().for_each(|e| f(e));
+                next.exprs(f);
+            }
+            Stmt::EffectDyn { prim, next, .. } => {
+                f(prim);
+                next.exprs(f);
+            }
+            Stmt::Case(e, _, alts) => {
+                f(e);
+                alts.iter().for_each(|a| a.body.exprs(f));
+            }
+            Stmt::Jump(_, xs) => xs.iter().for_each(|e| f(e)),
+            Stmt::Return(e) | Stmt::Residual(e) => f(e),
+        }
+    }
+
     fn jumps(&self, out: &mut Vec<StateId>) {
         match self {
             Stmt::Let(_, _, n) | Stmt::LetRec(_, n) => n.jumps(out),
@@ -99,31 +127,50 @@ impl Stmt {
     }
 
     /// Substitute let-bound atoms (`let a = b`) into the rest.
-    fn propagate_copies(&mut self, m: &mut std::collections::HashMap<VarId, Expr>) {
-        let sub = |e: &mut Expr, m: &std::collections::HashMap<VarId, Expr>| crate::core::subst(e, m);
+    fn propagate_copies(&mut self, m: &mut std::collections::HashMap<VarId, Expr>, w: &Wired) {
+        let sub = |e: &mut Expr, m: &std::collections::HashMap<VarId, Expr>| {
+            crate::core::subst(e, m);
+            fold_deep(e, w);
+        };
+        // A branch on a known value: take the alternative.
+        if let Stmt::Case(e, b, alts) = self {
+            sub(e, m);
+            let pick = match &*e {
+                Expr::Con(c) => alts.iter().position(|a| a.pat == Pat::Con(*c) && a.binds.is_empty()),
+                Expr::Lit(l @ (Lit::Int(_) | Lit::Char(_))) => alts.iter().position(|a| matches!(&a.pat, Pat::Lit(k) if k == l)),
+                _ => None,
+            }
+            .or_else(|| if matches!(&*e, Expr::Con(_) | Expr::Lit(Lit::Int(_) | Lit::Char(_))) { alts.iter().position(|a| a.pat == Pat::Default) } else { None });
+            if let Some(i) = pick {
+                let body = std::mem::replace(&mut alts[i].body, Stmt::Return(Expr::Erased));
+                let (b, e) = (*b, std::mem::replace(e, Expr::Erased));
+                *self = Stmt::Let(b, e, Box::new(body));
+                return self.propagate_copies(m, w);
+            }
+        }
         match self {
             Stmt::Let(x, e, n) => {
                 sub(e, m);
                 if e.is_atom() {
                     m.insert(*x, e.clone());
                 }
-                n.propagate_copies(m);
+                n.propagate_copies(m, w);
             }
             Stmt::LetRec(bs, n) => {
                 bs.iter_mut().for_each(|(_, e)| sub(e, m));
-                n.propagate_copies(m);
+                n.propagate_copies(m, w);
             }
             Stmt::Effect { args, next, .. } => {
                 args.iter_mut().for_each(|a| sub(a, m));
-                next.propagate_copies(m);
+                next.propagate_copies(m, w);
             }
             Stmt::EffectDyn { prim, next, .. } => {
                 sub(prim, m);
-                next.propagate_copies(m);
+                next.propagate_copies(m, w);
             }
             Stmt::Case(e, _, alts) => {
                 sub(e, m);
-                alts.iter_mut().for_each(|a| a.body.propagate_copies(m));
+                alts.iter_mut().for_each(|a| a.body.propagate_copies(&mut m.clone(), w));
             }
             Stmt::Jump(_, args) => args.iter_mut().for_each(|a| sub(a, m)),
             Stmt::Return(e) | Stmt::Residual(e) => sub(e, m),
@@ -267,9 +314,11 @@ impl Mir {
         }
     }
 
-    pub fn propagate_copies(&mut self) {
+    /// Substitute atoms bound by `let`, fold builtins over literals and take
+    /// branches on known values.
+    pub fn propagate_copies(&mut self, w: &Wired) {
         for s in &mut self.states {
-            s.body.propagate_copies(&mut std::collections::HashMap::new());
+            s.body.propagate_copies(&mut std::collections::HashMap::new(), w);
         }
     }
 
@@ -391,5 +440,36 @@ fn pp_stmt(s: &Stmt, p: &Program, ind: usize, out: &mut String) {
         }
         Stmt::Return(e) => out.push_str(&format!("{pad}return {}\n", p.pp_expr(e, ind + 2))),
         Stmt::Residual(e) => out.push_str(&format!("{pad}residual {}\n", p.pp_expr(e, ind + 2))),
+    }
+}
+
+/// Fold builtins applied to literals, innermost first.
+fn fold_deep(e: &mut Expr, w: &Wired) {
+    match e {
+        Expr::App(h, xs) => {
+            fold_deep(h, w);
+            xs.iter_mut().for_each(|x| fold_deep(x, w));
+            if let Expr::Builtin(b) = **h {
+                if xs.len() == b.arity() as usize {
+                    if let Some(v) = crate::simplify::fold(w, b, xs) {
+                        *e = v;
+                    }
+                }
+            }
+        }
+        Expr::Lam(_, b) => fold_deep(b, w),
+        Expr::Let(_, r, b) => {
+            fold_deep(r, w);
+            fold_deep(b, w);
+        }
+        Expr::LetRec(bs, b) => {
+            bs.iter_mut().for_each(|(_, r)| fold_deep(r, w));
+            fold_deep(b, w);
+        }
+        Expr::Case(s, _, alts) => {
+            fold_deep(s, w);
+            alts.iter_mut().for_each(|a| fold_deep(&mut a.body, w));
+        }
+        _ => {}
     }
 }

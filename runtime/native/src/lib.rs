@@ -123,6 +123,7 @@ unsafe fn shape(h: u64) -> (usize, usize, usize) {
         layout::PAP => (2 + pl, 1, 1 + pl),
         layout::THUNK => (2 + pl, 2, pl),
         layout::IND => (2 + pl, 1, 1),
+        layout::ARRAY => (4, 0, 0),
         _ => (2, 0, 0),
     }
 }
@@ -142,8 +143,14 @@ pub unsafe extern "C" fn rt_free(p: Obj) {
         while let Some(q) = stack.pop() {
             rt_check(q);
             let (size, first, n) = shape(*q);
+            // A buffer's values live in its data block.
+            let (base, first, n) = if layout::kind(*q) == layout::ARRAY {
+                (*q.add(3) as *mut u64, 0, *q.add(1) as usize)
+            } else {
+                (q, first, n)
+            };
             for i in first..first + n {
-                let c = *q.add(i) as Obj;
+                let c = *base.add(i) as Obj;
                 if is_imm(c) {
                     continue;
                 }
@@ -153,6 +160,9 @@ pub unsafe extern "C" fn rt_free(p: Obj) {
                 } else if h >= RC_ONE {
                     stack.push(c);
                 }
+            }
+            if layout::kind(*q) == layout::ARRAY {
+                arr_release(q);
             }
             stat(layout::stats::FREES, 1);
             stat(layout::stats::FREED_WORDS, size as i64);
@@ -492,6 +502,98 @@ pub unsafe extern "C" fn rt_prim_put_char(h: Obj, c: Obj) -> Obj {
             Ok(d) => from_data(d),
             Err(e) => die(&e),
         }
+    }
+}
+
+/// `PutChar` with the handle known at compile time and the character raw:
+/// no objects involved.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rt_put_char_raw(hn: i64, c: i64) {
+    unsafe {
+        if hn == lhc_rt_common::STDOUT {
+            let out = &mut *(&raw mut OUT);
+            if c < 0x80 {
+                out.push(c as u8);
+            } else {
+                let ch = char::from_u32(c as u32).unwrap_or('\u{fffd}');
+                let mut b = [0; 4];
+                out.extend_from_slice(ch.encode_utf8(&mut b).as_bytes());
+            }
+            if out.len() >= 1 << 16 {
+                flush_out();
+            }
+            return;
+        }
+        flush_out();
+        let ch = char::from_u32(c as u32).unwrap_or('\u{fffd}');
+        if let Err(e) = world().perform(Prim::PutChar, vec![Data::Handle(hn), Data::Char(ch)]) {
+            die(&e);
+        }
+    }
+}
+
+// Buffers ---------------------------------------------------------------------
+//
+// A list the compiler proved is built by accumulation (`go (x : acc)`) and
+// then only walked: `[hdr, len, cap, data]`, the values contiguous in a
+// malloc'd block. Pushing onto the only reference writes in place.
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rt_arr_new(hint: i64) -> Obj {
+    unsafe {
+        let cap = (hint.max(0) as usize).max(8);
+        let data = Vec::<u64>::with_capacity(cap).leak().as_mut_ptr();
+        let o = alloc(4);
+        *o = fresh(layout::ARRAY, 0);
+        *o.add(1) = 0;
+        *o.add(2) = cap as u64;
+        *o.add(3) = data as u64;
+        o
+    }
+}
+
+/// Push `x` (consumed) onto `a` (consumed); the result is the buffer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rt_arr_push(a: Obj, x: Obj) -> Obj {
+    unsafe {
+        let a = if *a >= 2 * RC_ONE || *a < RC_ONE { arr_copy(a) } else { a };
+        let (len, cap) = (*a.add(1) as usize, *a.add(2) as usize);
+        let mut data = *a.add(3) as *mut u64;
+        if len == cap {
+            let mut v = Vec::from_raw_parts(data, len, cap);
+            v.reserve(cap);
+            *a.add(2) = v.capacity() as u64;
+            data = v.leak().as_mut_ptr();
+            *a.add(3) = data as u64;
+        }
+        *data.add(len) = x as u64;
+        *a.add(1) = (len + 1) as u64;
+        a
+    }
+}
+
+/// A private copy of a shared buffer (its reference is given up).
+unsafe fn arr_copy(a: Obj) -> Obj {
+    unsafe {
+        let len = *a.add(1) as usize;
+        let b = rt_arr_new(len as i64 * 2);
+        let (src, dst) = (*a.add(3) as *const u64, *b.add(3) as *mut u64);
+        for i in 0..len {
+            let x = *src.add(i) as Obj;
+            dup(x);
+            *dst.add(i) = x as u64;
+        }
+        *b.add(1) = len as u64;
+        drop_ref(a);
+        b
+    }
+}
+
+/// Free a dead buffer's data block (its values were already dropped).
+unsafe fn arr_release(a: Obj) {
+    unsafe {
+        let (cap, data) = (*a.add(2) as usize, *a.add(3) as *mut u64);
+        drop(Vec::from_raw_parts(data, 0, cap));
     }
 }
 

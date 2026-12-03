@@ -29,6 +29,14 @@ pub enum Builtin {
     UnpackFoldrCString,
     // Inserted by GHC's desugarer for incomplete patterns and missing methods.
     RuntimeError,
+    // Introduced by lhc (`buffers.rs`): a list built by accumulation, as a
+    // contiguous buffer. `ArrNew hint` is empty; `ArrPush a x` pushes in
+    // place when `a` is the only reference; `ArrLen a`; `ArrAt a i` is the
+    // element at `i` (evaluated).
+    ArrNew,
+    ArrPush,
+    ArrLen,
+    ArrAt,
 }
 
 use Builtin::*;
@@ -59,6 +67,11 @@ const TABLE: &[(&str, Builtin, u32)] = &[
     ("GHC.Internal.Control.Exception.Base.recConError", RuntimeError, 1),
     ("GHC.Internal.Control.Exception.Base.noMethodBindingError", RuntimeError, 1),
     ("GHC.Internal.Control.Exception.Base.nonExhaustiveGuardsError", RuntimeError, 1),
+    // Not lang items: names no Haskell program can refer to.
+    ("lhc#arrNew", ArrNew, 1),
+    ("lhc#arrPush", ArrPush, 2),
+    ("lhc#arrLen", ArrLen, 1),
+    ("lhc#arrAt", ArrAt, 2),
 ];
 
 impl Builtin {

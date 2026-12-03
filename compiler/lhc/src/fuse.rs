@@ -34,7 +34,7 @@ const MAX_DUP: usize = 400;
 
 pub fn fuse(p: &mut Program) -> usize {
     let arity: Vec<Option<usize>> = p.globals.iter().map(|g| if let Expr::Lam(ps, _) = &g.body { Some(ps.len()) } else { None }).collect();
-    let sigs = crate::strict::analyze(p, &arity);
+    let sigs = crate::strict::strictness(p, &arity);
     let info: Vec<Option<Fun>> = p
         .globals
         .iter()
