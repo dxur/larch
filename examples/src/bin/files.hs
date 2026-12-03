@@ -3,19 +3,19 @@ module Main where
 -- Files and the standard streams are handles; expected failures (a missing
 -- file, the end of input) are `Result` values, not exceptions.
 
-countLines :: Handle -> Int -> Program Int
+countLines :: Handle -> Int -> IO Int
 countLines h n = do
     r <- hGetLine h
     case r of
         Ok _ -> countLines h (n + 1)
         Err _ -> return n
 
-report :: String -> Result String () -> Program ()
+report :: String -> Result String () -> IO ()
 report what r = case r of
     Ok () -> putStrLn (what ++ ": ok")
     Err e -> putStrLn (what ++ ": " ++ e)
 
-main :: Program ()
+main :: IO ()
 main = do
     args <- getArgs
     let path = "/tmp/lhc-example-files.txt"

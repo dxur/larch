@@ -1080,11 +1080,40 @@ lhcCheck ctx = do
         status "Checking" (pkgLabel m)
         forM_ (lBins (cLayout ctx)) $ \b -> runOrFail Nothing lhc (["check"] ++ lhcIncludes m b ++ [binMain b])
 
--- | Editor flags for a file of an lhc package: lhc's language, plus the
--- package's module directories.
+{- | Editor flags for a file of an lhc package: lhc's language, the core
+library's modules as targets, and the module directories of every lhc
+package in the enclosing workspace (or just this one, outside a workspace).
+
+HLS makes one unit per distinct set of flags, and a file belongs to one unit
+only. If each package had its own flags, the core modules would belong to
+whichever package was opened first and every other package would fail to
+import the Prelude. So all lhc packages of a workspace, and the core library
+itself, share one set of flags, hence one unit.
+-}
 lhcIdeFlags :: Manifest -> IO [String]
 lhcIdeFlags m = do
     lhc <- findLhc (mRoot m)
-    layout <- discoverLayout m
-    let dirs = nub (srcDir m : concatMap binSrcDirs (lBins layout))
-    lines <$> readOrFail Nothing lhc (["ide-flags"] ++ concat [["-i", d] | d <- dirs])
+    ws <- enclosingWorkspace (mRoot m)
+    pkgs <- case ws of
+        Nothing -> pure [m]
+        Just w -> do
+            ms <- mapM loadManifest (wMembers w)
+            pure [p | p <- ms, mCompiler p == Lhc]
+    core <- traverse makeAbsolute =<< lhcCoreDir lhc
+    let pkgDirs p = do
+            let bin = srcDir p </> "bin"
+            hasBin <- doesDirectoryExist bin
+            subs <- if hasBin then map (bin </>) <$> listDirectory bin else pure []
+            filterM doesDirectoryExist (srcDir p : subs)
+    dirs <- filter ((/= core) . Just) . sort . nub <$> (mapM makeAbsolute . concat =<< mapM pkgDirs (m : pkgs))
+    flags <- lines <$> readOrFail Nothing lhc (["ide-flags"] ++ concat [["-i", d] | d <- dirs])
+    coreSrcs <- maybe (pure []) (\d -> allSourcesUnder [d]) core
+    pure (flags ++ coreSrcs)
+  where
+    -- The nearest workspace above the package, member or not (the core
+    -- library is not a member, but shares the workspace's session).
+    enclosingWorkspace dir = do
+        let parent = takeDirectory dir
+        if parent == dir
+            then pure Nothing
+            else loadWorkspace parent >>= maybe (enclosingWorkspace parent) (pure . Just)

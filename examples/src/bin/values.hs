@@ -2,14 +2,14 @@ module Main where
 nats :: [Int]
 nats = go 0 where go n = n : go (n + 1)
 
-twice :: Program () -> Program ()
+twice :: IO () -> IO ()
 twice p = p >> p
 
 classify :: Int -> String
 classify 0 = "zero"
 classify 1 = "one"
 
-main :: Program ()
+main :: IO ()
 main = do
     let greet = putStrLn "same program value, run again"
     twice greet

@@ -7,7 +7,7 @@ sumList :: Int -> [Int] -> Int
 sumList acc [] = acc
 sumList acc (x : xs) = sumList (acc + x) xs
 
-main :: Program ()
+main :: IO ()
 main = do
     args <- getArgs
     case args of

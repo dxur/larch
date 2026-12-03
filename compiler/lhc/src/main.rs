@@ -255,7 +255,7 @@ fn frontend(file: &Path, out: &Path) -> Result<(), String> {
 static INCLUDES: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
 
 fn core_dir() -> PathBuf {
-    let d = std::env::var_os("LHC_CORE").map(PathBuf::from).unwrap_or_else(|| repo().join("libs/core"));
+    let d = std::env::var_os("LHC_CORE").map(PathBuf::from).unwrap_or_else(|| repo().join("libs/core/src"));
     std::fs::canonicalize(&d).unwrap_or(d)
 }
 

@@ -1,17 +1,17 @@
 module Main where
 
-countdown :: Int -> Program ()
+countdown :: Int -> IO ()
 countdown 0 = putStrLn "liftoff"
 countdown n = print n >> countdown (n - 1)
 
-echo :: Program ()
+echo :: IO ()
 echo = do
     l <- getLine
     if l == "quit"
         then putStrLn "bye"
         else putStrLn ("> " ++ l) >> echo
 
-main :: Program ()
+main :: IO ()
 main = do
     countdown 3
     args <- getArgs

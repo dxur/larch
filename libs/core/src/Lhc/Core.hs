@@ -15,11 +15,10 @@ module Lhc.Core (
     Int,
 
     -- * Programs
-    Program (..),
+    IO (..),
     Prim (..),
     Result (..),
     Handle (..),
-    Chan (..),
 
     -- * Builtins
     integerToInt,
@@ -48,10 +47,13 @@ data Int
 
 {- | A program: a pure description of a state machine. @Do p k@ asks the
 runtime to perform @p@ and continue with @k@ applied to its result.
+
+Named @IO@ so programs read like Haskell, but it is not GHC's @IO@: it is
+an ordinary data type, and running it is the runtime's job.
 -}
-data Program a where
-    Done :: a -> Program a
-    Do :: Prim r -> (r -> Program a) -> Program a
+data IO a where
+    Done :: a -> IO a
+    Do :: Prim r -> (r -> IO a) -> IO a
 
 {- | The closed primitive table: everything a program can ask of the world.
 Expected failures (a missing file, the end of input) come back as 'Err'.
@@ -66,21 +68,12 @@ data Prim r where
     ReadLine :: Handle -> Prim (Result [Char] [Char])
     ReadAll :: Handle -> Prim (Result [Char] [Char])
     GetArgs :: Prim [[Char]]
-    -- Threads: share nothing, talk over channels. A value sent (or a
-    -- program spawned) is the receiver's own from then on.
-    Spawn :: Program () -> Prim ()
-    NewChan :: Prim (Chan a)
-    Send :: Chan a -> a -> Prim ()
-    Recv :: Chan a -> Prim a
 
 -- | The outcome of something that can fail in an expected way.
 data Result e a = Ok a | Err e
 
 -- | An open file or standard stream (0, 1, 2: stdin, stdout, stderr).
 data Handle = Handle Int
-
--- | A channel between threads.
-data Chan a = Chan Int
 
 builtin :: a
 builtin = builtin

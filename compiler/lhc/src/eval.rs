@@ -9,7 +9,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use lhc_rt_common::{Arg, Data, Kind, Machine, Panic, Prim, Reply, Step};
+use lhc_rt_common::{Data, Kind, Machine, Panic, Prim, Step};
 
 use crate::builtins::Builtin;
 use crate::ir::{ConId, Expr, Lit, MirProgram, Pat, Program, Stmt};
@@ -471,7 +471,7 @@ impl Interp {
 
     // The machine's side of the step loop ----------------------------------
 
-    fn step(&mut self, v: Value) -> R<Step<Thunk, Thunk>> {
+    fn step(&mut self, v: Value) -> R<Step<Thunk>> {
         let w = &self.prog.wired;
         match v {
             Value::Con(c, _) if c == w.done => Ok(Step::Done),
@@ -480,12 +480,12 @@ impl Interp {
                 let (prim, args) = self.prim_of(pv)?;
                 Ok(Step::Do { prim, args, k: f[1].clone() })
             }
-            v => panic(format!("main did not evaluate to a Program step, got {}", self.describe(&v))),
+            v => panic(format!("main did not evaluate to an IO step, got {}", self.describe(&v))),
         }
     }
 
     /// A `Prim` value: which primitive, and its marshalled arguments.
-    fn prim_of(&mut self, pv: Value) -> R<(Prim, Vec<Arg<Thunk>>)> {
+    fn prim_of(&mut self, pv: Value) -> R<(Prim, Vec<Data>)> {
         let (prim, fields) = match pv {
             Value::Con(pc, pf) => match self.prims[pc as usize] {
                 Some(p) => (p, pf),
@@ -497,24 +497,22 @@ impl Interp {
         Ok((prim, self.marshal(prim, &thunks)?))
     }
 
-    fn marshal(&mut self, prim: Prim, fields: &[Thunk]) -> R<Vec<Arg<Thunk>>> {
+    fn marshal(&mut self, prim: Prim, fields: &[Thunk]) -> R<Vec<Data>> {
         let mut args = Vec::new();
         for (kind, t) in prim.params().iter().zip(fields) {
             args.push(match kind {
-                Kind::Str => Arg::Data(Data::Str(self.string(t)?)),
-                Kind::Handle => Arg::Data(Data::Handle(self.boxed_int(t)?)),
-                Kind::Chan => Arg::Data(Data::Chan(self.boxed_int(t)?)),
-                Kind::Value => Arg::Value(t.clone()),
+                Kind::Str => Data::Str(self.string(t)?),
+                Kind::Handle => Data::Handle(self.boxed_int(t)?),
             });
         }
         Ok(args)
     }
 
-    /// `Handle n` / `Chan n`: the `n`.
+    /// `Handle n`: the `n`.
     fn boxed_int(&mut self, t: &Thunk) -> R<i64> {
         match self.force(t)? {
             Value::Con(_, f) if f.len() == 1 => self.int(&f[0]),
-            v => panic(format!("expected a handle or channel, got {}", self.describe(&v))),
+            v => panic(format!("expected a handle, got {}", self.describe(&v))),
         }
     }
 
@@ -526,54 +524,26 @@ impl Interp {
             Data::Str(s) => self.string_value(&s),
             Data::StrList(xs) => self.list(xs.iter().map(|s| self.string_value(s)).collect(), None),
             Data::Handle(h) => con1(w.handle, Value::Int(h)),
-            Data::Chan(c) => con1(w.chan, Value::Int(c)),
             Data::Ok(d) => con1(w.ok, self.from_data(*d)),
             Data::Err(e) => con1(w.err, self.string_value(&e)),
-        }
-    }
-
-    fn reply(&self, r: Reply<Thunk>) -> Thunk {
-        match r {
-            Reply::Data(d) => Thunk::done(self.from_data(d)),
-            Reply::Value(t) => t,
         }
     }
 }
 
 impl Machine for Interp {
     type Cont = Thunk;
-    type Val = Thunk;
 
-    fn start(&mut self) -> R<Step<Thunk, Thunk>> {
+    fn start(&mut self) -> R<Step<Thunk>> {
         let t = self.globals[self.main as usize].clone();
         let v = self.force(&t)?;
         self.step(v)
     }
 
-    fn resume(&mut self, k: Thunk, result: Reply<Thunk>) -> R<Step<Thunk, Thunk>> {
+    fn resume(&mut self, k: Thunk, result: Data) -> R<Step<Thunk>> {
         let kv = self.force(&k)?;
-        let r = self.reply(result);
+        let r = Thunk::done(self.from_data(result));
         let v = self.apply(kv, vec![r])?;
         self.step(v)
-    }
-
-    fn spawn(&mut self, program: Thunk) -> R<Step<Thunk, Thunk>> {
-        let v = self.force(&program)?;
-        self.step(v)
-    }
-
-    fn evaluate(&mut self, value: &Thunk) -> R<()> {
-        let mut seen = std::collections::HashSet::new();
-        let mut stack = vec![value.clone()];
-        while let Some(t) = stack.pop() {
-            if !seen.insert(Rc::as_ptr(&t.0)) {
-                continue;
-            }
-            if let Value::Con(_, fields) = self.force(&t)? {
-                stack.extend(fields.iter().cloned());
-            }
-        }
-        Ok(())
     }
 }
 
@@ -615,7 +585,7 @@ impl MirMachine {
         MirMachine { interp, mir }
     }
 
-    fn exec(&mut self, mut stmt: Rc<Stmt>, mut env: Env) -> R<Step<MCont, Thunk>> {
+    fn exec(&mut self, mut stmt: Rc<Stmt>, mut env: Env) -> R<Step<MCont>> {
         let it = &mut self.interp;
         loop {
             stmt = match &*stmt {
@@ -691,7 +661,7 @@ impl MirMachine {
     }
 }
 
-fn map_cont(s: Step<Thunk, Thunk>) -> Step<MCont, Thunk> {
+fn map_cont(s: Step<Thunk>) -> Step<MCont> {
     match s {
         Step::Done => Step::Done,
         Step::Do { prim, args, k } => Step::Do { prim, args, k: MCont::Dyn(k) },
@@ -700,29 +670,19 @@ fn map_cont(s: Step<Thunk, Thunk>) -> Step<MCont, Thunk> {
 
 impl Machine for MirMachine {
     type Cont = MCont;
-    type Val = Thunk;
 
-    fn start(&mut self) -> R<Step<MCont, Thunk>> {
+    fn start(&mut self) -> R<Step<MCont>> {
         let entry = self.mir.states[self.mir.entry as usize].clone();
         self.exec(entry, Env::default())
     }
 
-    fn resume(&mut self, k: MCont, result: Reply<Thunk>) -> R<Step<MCont, Thunk>> {
+    fn resume(&mut self, k: MCont, result: Data) -> R<Step<MCont>> {
         match k {
             MCont::Stmt(next, env) => {
-                let r = self.interp.reply(result);
+                let r = Thunk::done(self.interp.from_data(result));
                 self.exec(next, env.push(r))
             }
             MCont::Dyn(t) => Ok(map_cont(self.interp.resume(t, result)?)),
         }
-    }
-
-    /// Spawned threads run dynamically (only main is unrolled).
-    fn spawn(&mut self, program: Thunk) -> R<Step<MCont, Thunk>> {
-        Ok(map_cont(self.interp.spawn(program)?))
-    }
-
-    fn evaluate(&mut self, value: &Thunk) -> R<()> {
-        self.interp.evaluate(value)
     }
 }

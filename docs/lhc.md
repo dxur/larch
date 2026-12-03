@@ -13,7 +13,7 @@ never runs it, so a program can be copied, stored, inspected or run twice.
 
 **The runtime.** A loop that takes a step, performs its primitive against the
 real world, feeds the result to the continuation, and repeats. The primitive
-table (files, time, threads, approved native wrappers) is closed, and it is the
+table (files, time, approved native wrappers) is closed, and it is the
 only way the language touches the outside world.
 
 **The seal is mechanical.** There is no unsafe escape hatch to forbid, because
@@ -148,7 +148,7 @@ and `-O2` (unrolled MIR).
 Modelled on Rust's `core`: ordinary source whose items the compiler treats
 specially ("lang items"), found by qualified name.
 
-* `Lhc.Core` — `Int`, `Program`, `Prim`, and the pure builtins (`addInt`, ...).
+* `Lhc.Core` — `Int`, `IO` (the program type: `Done` / `Do`, not GHC's `IO`), `Prim`, and the pure builtins (`addInt`, ...).
   A builtin is declared with a type and a placeholder body; the backend supplies
   its meaning. `Prim` constructors are the runtime's primitive table.
 * `Prelude` — classes and functions written in plain Haskell on top of
@@ -170,31 +170,22 @@ compiler/
 runtime/
   common/         lhc-rt-common (Rust): step loop, primitive table, object layout
   native/         lhc-rt-native (Rust staticlib): linked into every compiled program
-libs/core/        the core library (Lhc.Core, Prelude)
+libs/core/        the core library (src/Lhc/Core.hs, src/Prelude.hs)
 examples/, bench/ lhc packages (one binary per file in src/bin/)
 ```
 
-### Threads, channels and files
+### Files
 
-All of it is primitives in the closed table (`Lhc.Core.Prim`); the Prelude
-builds the familiar functions on top in plain Haskell (`putStr` is `Write
-stdout`, `readFile` opens, reads and closes a handle).
+Files and the standard streams are primitives in the closed table
+(`Lhc.Core.Prim`); the Prelude builds the familiar functions on top in plain
+Haskell (`putStr` is `Write stdout`, `readFile` opens, reads and closes a
+handle).
 
 * Files and the standard streams are handles (0, 1, 2 are stdin, stdout,
   stderr). Expected failures — a missing file, the end of input — come back
   as `Err` values (`Result` is a monad, so `do` stops at the first `Err`).
-* `spawn` runs a `Program ()` on a new thread; `newChan`, `send` and `recv`
-  are the only way threads talk. Threads share nothing: natively each one is
-  an OS thread with its own heap (bump region, free lists, CAFs), and a
-  spawned program or a sent value is deep-copied for its receiver, so
-  reference counts stay plain integers and nothing is ever locked on the
-  heap. `send` evaluates the message completely first (constructors all the
-  way down; functions are values), so the work happens in the sender.
-* The program ends when the main thread does. If every thread waits on a
-  channel, that is a deadlock: a panic, not a hang.
-* The reference interpreter runs the same semantics on green threads
-  (switching at every effect), so `tests/examples.sh` checks threaded
-  programs against it too.
+* There are no threads for now: the program is one step loop on one heap.
+  Real multithreading is a later design.
 
 ### lhc packages in larch
 
@@ -208,7 +199,11 @@ PATH.
 `larch-analyzer` gives HLS lhc's language: larch asks `lhc ide-flags`, which
 prints the front end's own GHC flags (core library on the search path, `base`
 hidden, rebindable syntax, ...), so the editor typechecks exactly what lhc
-compiles.
+compiles. Every lhc package of a workspace, and the core library itself, gets
+the same flags (all their module directories, the core modules as targets):
+HLS makes one unit per set of flags and a file belongs to one unit only, so
+separate flags would leave the core modules to whichever package was opened
+first.
 
 ## Milestones
 
@@ -217,7 +212,7 @@ compiles.
 * **M1** — a real Prelude: total functions, `Result`, `Eq`/`Ord`/`Show`/`Num`/
   `Monad`, deriving, files and time primitives.
 * **M2** — native code via Cranelift.
-* **M3** — compile-time memory management (done: see above), fuel, threads.
+* **M3** — compile-time memory management (done: see above), fuel.
 * **M4** — the optimizer: interpreter inlining, step machines, thunk speculation.
 
 ## IR format (`.lhcir`, M0)

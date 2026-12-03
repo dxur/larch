@@ -109,7 +109,7 @@ languageFlags core dirs =
     , "-XImplicitPrelude"
     , "-XNamedDefaults" -- the core library declares `default Num (Int)`
     , "-main-is"
-    , "Lhc.NoMain.main" -- main is a Program, not IO
+    , "Lhc.NoMain.main" -- main is lhc's IO (Lhc.Core.IO), not GHC's
     ]
         ++ ["-i" ++ d | d <- core : dirs]
 

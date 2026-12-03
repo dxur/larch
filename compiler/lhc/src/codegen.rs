@@ -545,8 +545,6 @@ impl Gen<'_> {
         match e {
             Expr::Lit(l) => Some(self.lit(l)),
             Expr::Erased => Some(self.erased()),
-            // A CAF is per-thread state (thread-local), not a constant.
-            Expr::Global(g) if self.arity[*g as usize].is_none() => None,
             Expr::Global(g) => Some(self.global_ref(*g)),
             Expr::Con(c) if self.con_arity(*c) == 0 => Some(self.con_value(*c)),
             Expr::App(h, xs) => {
@@ -655,7 +653,7 @@ impl Gen<'_> {
                 let mut f = F::new();
                 self.value(&mut f, &body, true);
                 self.function(&format!("@cafc{g}"), "", f);
-                let _ = writeln!(self.data, "@caf{g} = private thread_local(localexec) global {{ i64, ptr }} {{ i64 {}, ptr @cafc{g} }}", header(layout::THUNK, 0));
+                let _ = writeln!(self.data, "@caf{g} = private global {{ i64, ptr }} {{ i64 {}, ptr @cafc{g} }}", header(layout::THUNK, 0));
             }
         }
     }
@@ -1574,21 +1572,10 @@ declare ptr @rt_perform_dyn(ptr)
 declare void @rt_run_dynamic(ptr)
 declare i32 @rt_start(i32, ptr, ptr)
 
-; Each thread has its own heap: bump region and free lists (shared nothing).
-@lhc_hp = thread_local(localexec) global ptr null
-@lhc_lim = thread_local(localexec) global ptr null
-@lhc_free = thread_local(localexec) global [256 x ptr] zeroinitializer
-
-; This thread's heap state, for the runtime.
-define ptr @lhc_tls_hp() {
-  ret ptr @lhc_hp
-}
-define ptr @lhc_tls_lim() {
-  ret ptr @lhc_lim
-}
-define ptr @lhc_tls_free() {
-  ret ptr @lhc_free
-}
+; The heap: bump region and free lists (shared with the runtime).
+@lhc_hp = global ptr null
+@lhc_lim = global ptr null
+@lhc_free = global [256 x ptr] zeroinitializer
 
 define i32 @main(i32 %argc, ptr %argv) {
   %r = call i32 @rt_start(i32 %argc, ptr %argv, ptr @lhc_main)
@@ -1831,7 +1818,6 @@ define ptr @lhc_apply_1(ptr %f, ptr %x1) {{
         table[cons::OK] = w.ok as i64;
         table[cons::ERR] = w.err as i64;
         table[cons::HANDLE] = w.handle as i64;
-        table[cons::CHAN] = w.chan as i64;
         for (i, (name, _)) in Prim::TABLE.iter().enumerate() {
             table[cons::PRIMS + i] = self.p.cons.iter().position(|c| c.name == *name).map_or(-1, |c| c as i64);
         }

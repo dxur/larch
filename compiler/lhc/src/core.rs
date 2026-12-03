@@ -84,7 +84,6 @@ pub struct Wired {
     pub ok: ConId,
     pub err: ConId,
     pub handle: ConId,
-    pub chan: ConId,
 }
 
 pub struct Global {
@@ -608,7 +607,6 @@ pub fn lower(modules: &[Sx]) -> Result<Program, Vec<String>> {
         ok: l.con("Lhc.Core.Ok", 1),
         err: l.con("Lhc.Core.Err", 1),
         handle: l.con("Lhc.Core.Handle", 1),
-        chan: l.con("Lhc.Core.Chan", 1),
     };
 
     let mut globals = Vec::with_capacity(binds.len());

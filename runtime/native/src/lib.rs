@@ -1,23 +1,17 @@
 //! lhc's native runtime, linked into every compiled program.
 //!
 //! Generated code owns evaluation (`lhc_eval`, `lhc_apply_1`) and the
-//! program (`lhc_main`); this crate owns memory, the primitive table, panics,
-//! threads and the dynamic step loop for program steps that were not unrolled.
+//! program (`lhc_main`); this crate owns memory, the primitive table, panics
+//! and the dynamic step loop for program steps that were not unrolled.
 //!
 //! Every function here that takes an object takes ownership of it (see
 //! `layout.rs`); objects it returns are owned by the caller.
-//!
-//! Threads share nothing. Each OS thread has its own heap (bump region, free
-//! lists and CAFs are thread-local in generated code), so reference counts
-//! stay plain integers. A program given to `spawn` and a value given to
-//! `send` are deep-copied into memory only the receiver will ever reach;
-//! static data is immutable and shared.
+
 
 use std::cell::RefCell;
-use std::collections::{HashMap, VecDeque};
 use std::ffi::{CStr, c_char};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use lhc_rt_common::layout::{self, RC_ONE, SIZE_CLASSES, cons, fresh};
 use lhc_rt_common::{Data, Kind, Prim, World};
@@ -37,10 +31,10 @@ unsafe extern "C" {
     static lhc_con_arity: [u32; 0];
     /// 1 when built with `LHC_CHECK_RC=1`.
     static lhc_check_rc: u8;
-    /// This thread's heap state (thread-local in generated code).
-    fn lhc_tls_hp() -> *mut Obj;
-    fn lhc_tls_lim() -> *mut Obj;
-    fn lhc_tls_free() -> *mut [Obj; SIZE_CLASSES];
+    /// The heap: bump region and free lists (globals in generated code).
+    static mut lhc_hp: Obj;
+    static mut lhc_lim: Obj;
+    static mut lhc_free: [Obj; SIZE_CLASSES];
 }
 
 static WORLD: OnceLock<World> = OnceLock::new();
@@ -54,7 +48,7 @@ fn world() -> &'static World {
 // There is no collector. Generated code allocates inline (free list for the
 // size, else bump) and drops references explicitly; `rt_free` runs when a
 // count reaches zero and returns the object (and any children that die with
-// it) to this thread's free lists.
+// it) to the free lists.
 
 const CHUNK_WORDS: usize = 8 << 20; // 64 MiB
 
@@ -62,7 +56,7 @@ const CHUNK_WORDS: usize = 8 << 20; // 64 MiB
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rt_alloc(words: u64) -> Obj {
     unsafe {
-        let (hp, lim) = (lhc_tls_hp(), lhc_tls_lim());
+        let (hp, lim) = (&raw mut lhc_hp, &raw mut lhc_lim);
         let n = words as usize;
         if (*hp).is_null() || (*hp).add(n) > *lim {
             let size = CHUNK_WORDS.max(n);
@@ -83,7 +77,7 @@ unsafe fn alloc(words: usize) -> Obj {
             return rt_alloc(words as u64);
         }
         if words < SIZE_CLASSES {
-            let free = &mut *lhc_tls_free();
+            let free = &mut *(&raw mut lhc_free);
             let head = free[words];
             if !head.is_null() {
                 free[words] = *head as Obj;
@@ -120,7 +114,7 @@ thread_local! {
 pub unsafe extern "C" fn rt_free(p: Obj) {
     FREE_STACK.with(|s| unsafe {
         let stack = &mut *s.borrow_mut();
-        let free = &mut *lhc_tls_free();
+        let free = &mut *(&raw mut lhc_free);
         stack.push(p);
         while let Some(q) = stack.pop() {
             rt_check(q);
@@ -185,67 +179,6 @@ pub unsafe extern "C" fn rt_check(p: Obj) {
 #[unsafe(no_mangle)]
 pub extern "C" fn rt_count(d: i64) {
     LIVE.fetch_add(d, Ordering::Relaxed);
-}
-
-// Handing values to another thread ----------------------------------------
-
-/// A deep copy of a value that nothing else references: what crosses
-/// between threads. Sharing (and cycles) inside the value are kept. Static
-/// objects are immutable and shared, except CAF cells (thread-local state):
-/// an evaluated one is replaced by its value, a pending one by a fresh thunk
-/// with the same code.
-///
-/// With `evaluate`, the value is first evaluated completely (constructors
-/// all the way down; functions are values and are not entered), so the work
-/// happens in the sending thread.
-unsafe fn deep_copy(root: Obj, evaluate: bool) -> Obj {
-    unsafe {
-        let mut memo: HashMap<usize, Obj> = HashMap::new();
-        let mut work: Vec<(Obj, Obj, bool)> = Vec::new();
-        let r = copy_node(root, evaluate, &mut memo, &mut work);
-        while let Some((src, dst, ev)) = work.pop() {
-            let (_, first, n) = shape(*src);
-            // Only constructor fields are data to evaluate.
-            let ev = ev && layout::kind(*src) == layout::CON;
-            for i in first..first + n {
-                let c = copy_node(*src.add(i) as Obj, ev, &mut memo, &mut work);
-                *dst.add(i) = c as u64;
-            }
-        }
-        r
-    }
-}
-
-unsafe fn copy_node(p: Obj, evaluate: bool, memo: &mut HashMap<usize, Obj>, work: &mut Vec<(Obj, Obj, bool)>) -> Obj {
-    unsafe {
-        if let Some(&n) = memo.get(&(p as usize)) {
-            dup(n);
-            return n;
-        }
-        let h = *p;
-        let k = layout::kind(h);
-        let n = if evaluate && (k == layout::THUNK || k == layout::IND) {
-            copy_node(lhc_eval(p), true, memo, work)
-        } else if k == layout::IND {
-            copy_node(*p.add(1) as Obj, evaluate, memo, work)
-        } else if h < RC_ONE && k == layout::THUNK {
-            let t = alloc(2);
-            *t = fresh(layout::THUNK, 0);
-            *t.add(1) = *p.add(1);
-            t
-        } else if h < RC_ONE {
-            return p;
-        } else {
-            let (size, _, _) = shape(h);
-            let t = alloc(size);
-            std::ptr::copy_nonoverlapping(p, t, size);
-            *t = (h & (RC_ONE - 1)) | RC_ONE;
-            work.push((p, t, evaluate));
-            t
-        };
-        memo.insert(p as usize, n);
-        n
-    }
 }
 
 // Objects ---------------------------------------------------------------------
@@ -342,7 +275,7 @@ unsafe fn read_string(mut p: Obj) -> String {
     }
 }
 
-/// `Handle n` / `Chan n` (consumed): the `n`.
+/// `Handle n` (consumed): the `n`.
 unsafe fn boxed_int(p: Obj) -> i64 {
     unsafe {
         let v = lhc_evo(p);
@@ -362,7 +295,6 @@ unsafe fn from_data(d: Data) -> Obj {
                 list(items.into_iter(), std::ptr::null_mut())
             }
             Data::Handle(h) => con(cons::HANDLE, &[int_value(h)]),
-            Data::Chan(c) => con(cons::CHAN, &[int_value(c)]),
             Data::Ok(d) => con(cons::OK, &[from_data(*d)]),
             Data::Err(e) => con(cons::ERR, &[string(&e)]),
         }
@@ -371,7 +303,7 @@ unsafe fn from_data(d: Data) -> Obj {
 
 // Panics ----------------------------------------------------------------------
 
-/// A bug: stop the whole program (every thread).
+/// A bug: stop the program.
 fn die(msg: &str) -> ! {
     if let Some(w) = WORLD.get() {
         w.flush();
@@ -439,125 +371,11 @@ pub unsafe extern "C" fn rt_chr(i: i64) -> Obj {
     }
 }
 
-// Threads and channels --------------------------------------------------------
-
-/// A value in transit between threads: reachable from nowhere else.
-struct Msg(Obj);
-unsafe impl Send for Msg {}
-
-struct Chan {
-    state: Mutex<ChanState>,
-    ready: Condvar,
-}
-
-struct ChanState {
-    queue: VecDeque<Msg>,
-    /// Receivers waiting on this channel.
-    waiters: usize,
-}
-
-static CHANS: Mutex<Vec<Arc<Chan>>> = Mutex::new(Vec::new());
-
-/// Threads alive, and how many of them wait on a channel. When they all
-/// wait and no waiter has a message about to wake it, nothing ever will.
-static SCHED: Mutex<(usize, usize)> = Mutex::new((1, 0));
-
-/// No channel has a waiting receiver with a message ready for it (`own` is
-/// the caller's channel, already locked and known empty). A channel busy in
-/// another thread counts as activity.
-fn quiet(own: Option<&Arc<Chan>>) -> bool {
-    let cs = CHANS.lock().unwrap();
-    cs.iter().filter(|c| own.is_none_or(|o| !Arc::ptr_eq(c, o))).all(|c| match c.state.try_lock() {
-        Ok(st) => st.queue.is_empty() || st.waiters == 0,
-        Err(_) => false,
-    })
-}
-
-fn chan(id: i64) -> Arc<Chan> {
-    let cs = CHANS.lock().unwrap();
-    usize::try_from(id).ok().and_then(|i| cs.get(i).cloned()).unwrap_or_else(|| die(&format!("unknown channel {id}")))
-}
-
-fn deadlock() -> ! {
-    die("deadlock: every thread is waiting on a channel")
-}
-
-unsafe fn spawn(prog: Obj) -> Obj {
-    unsafe {
-        let m = Msg(deep_copy(prog, false));
-        drop_ref(prog);
-        SCHED.lock().unwrap().0 += 1;
-        let t = std::thread::Builder::new().stack_size(256 << 20).spawn(move || {
-            let m = m;
-            rt_run_dynamic(m.0);
-            let mut s = SCHED.lock().unwrap();
-            s.0 -= 1;
-            if s.0 > 0 && s.1 == s.0 && quiet(None) {
-                deadlock();
-            }
-        });
-        if t.is_err() {
-            die("could not start a thread");
-        }
-        con(cons::UNIT, &[])
-    }
-}
-
-unsafe fn new_chan() -> Obj {
-    let id = {
-        let mut cs = CHANS.lock().unwrap();
-        cs.push(Arc::new(Chan { state: Mutex::new(ChanState { queue: VecDeque::new(), waiters: 0 }), ready: Condvar::new() }));
-        cs.len() as i64 - 1
-    };
-    unsafe { from_data(Data::Chan(id)) }
-}
-
-unsafe fn send(c: Obj, v: Obj) -> Obj {
-    unsafe {
-        let ch = chan(boxed_int(c));
-        let m = Msg(deep_copy(v, true));
-        drop_ref(v);
-        ch.state.lock().unwrap().queue.push_back(m);
-        ch.ready.notify_one();
-        con(cons::UNIT, &[])
-    }
-}
-
-unsafe fn recv(c: Obj) -> Obj {
-    unsafe {
-        let ch = chan(boxed_int(c));
-        let mut st = ch.state.lock().unwrap();
-        loop {
-            if let Some(m) = st.queue.pop_front() {
-                return m.0;
-            }
-            st.waiters += 1;
-            {
-                let mut s = SCHED.lock().unwrap();
-                s.1 += 1;
-                if s.1 == s.0 && quiet(Some(&ch)) {
-                    deadlock();
-                }
-            }
-            st = ch.ready.wait(st).unwrap();
-            st.waiters -= 1;
-            SCHED.lock().unwrap().1 -= 1;
-        }
-    }
-}
-
 // Primitives ------------------------------------------------------------------
 
 /// Perform a primitive on its argument objects (consumed).
 unsafe fn perform(prim: Prim, args: &[Obj]) -> Obj {
     unsafe {
-        match prim {
-            Prim::Spawn => return spawn(args[0]),
-            Prim::NewChan => return new_chan(),
-            Prim::Send => return send(args[0], args[1]),
-            Prim::Recv => return recv(args[0]),
-            _ => {}
-        }
         let data: Vec<Data> = prim
             .params()
             .iter()
@@ -565,8 +383,6 @@ unsafe fn perform(prim: Prim, args: &[Obj]) -> Obj {
             .map(|(k, &a)| match k {
                 Kind::Str => Data::Str(read_string(a)),
                 Kind::Handle => Data::Handle(boxed_int(a)),
-                Kind::Chan => Data::Chan(boxed_int(a)),
-                Kind::Value => die("internal error: value argument to an I/O primitive"),
             })
             .collect();
         match world().perform(prim, data) {
@@ -596,10 +412,6 @@ prims! {
     rt_prim_read_line = ReadLine(h);
     rt_prim_read_all = ReadAll(h);
     rt_prim_get_args = GetArgs();
-    rt_prim_spawn = Spawn(p);
-    rt_prim_new_chan = NewChan();
-    rt_prim_send = Send(c, v);
-    rt_prim_recv = Recv(c);
 }
 
 /// Perform a primitive only known at run time (an evaluated `Prim` value).
@@ -624,8 +436,7 @@ pub unsafe extern "C" fn rt_perform_dyn(p: Obj) -> Obj {
     }
 }
 
-/// The dynamic step loop, for program steps the compiler did not unroll (and
-/// for spawned threads).
+/// The dynamic step loop, for program steps the compiler did not unroll.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rt_run_dynamic(mut prog: Obj) {
     unsafe {
@@ -644,7 +455,7 @@ pub unsafe extern "C" fn rt_run_dynamic(mut prog: Obj) {
                     let r = rt_perform_dyn(p);
                     prog = lhc_apply_1(k, r);
                 }
-                _ => die("a thread's program did not evaluate to a Program step"),
+                _ => die("the program did not evaluate to an IO step"),
             }
         }
     }
@@ -652,8 +463,7 @@ pub unsafe extern "C" fn rt_run_dynamic(mut prog: Obj) {
 
 // Entry -----------------------------------------------------------------------
 
-/// Called by the generated `main`: runs `lhc_main` on a large stack. The
-/// program ends when the main thread does.
+/// Called by the generated `main`: runs `lhc_main` on a large stack.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rt_start(argc: i32, argv: *const *const c_char, main: extern "C" fn()) -> i32 {
     let args: Vec<String> =

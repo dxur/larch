@@ -118,7 +118,7 @@ instance Monad (Result e) where
     Ok a >>= f = f a
     Err e >>= _ = Err e
 
-instance Monad Program where
+instance Monad IO where
     return = Done
     Done a >>= f = f a
     Do p k >>= f = Do p (\r -> k r >>= f)
@@ -202,42 +202,42 @@ stdin = Handle 0
 stdout = Handle 1
 stderr = Handle 2
 
-hPutStr :: Handle -> String -> Program (Result String ())
+hPutStr :: Handle -> String -> IO (Result String ())
 hPutStr h s = Do (Write h s) Done
 
-hGetLine :: Handle -> Program (Result String String)
+hGetLine :: Handle -> IO (Result String String)
 hGetLine h = Do (ReadLine h) Done
 
 -- | The rest of the handle's contents.
-hGetContents :: Handle -> Program (Result String String)
+hGetContents :: Handle -> IO (Result String String)
 hGetContents h = Do (ReadAll h) Done
 
-hClose :: Handle -> Program (Result String ())
+hClose :: Handle -> IO (Result String ())
 hClose h = Do (Close h) Done
 
-openFile, createFile, openAppend :: String -> Program (Result String Handle)
+openFile, createFile, openAppend :: String -> IO (Result String Handle)
 openFile p = Do (OpenRead p) Done
 createFile p = Do (OpenWrite p) Done
 openAppend p = Do (OpenAppend p) Done
 
 -- | Output to the standard streams cannot usefully fail; errors are ignored.
-putStr, putStrLn, eputStr, eputStrLn :: String -> Program ()
+putStr, putStrLn, eputStr, eputStrLn :: String -> IO ()
 putStr s = Do (Write stdout s) (\_ -> Done ())
 putStrLn s = putStr (s ++ "\n")
 eputStr s = Do (Write stderr s) (\_ -> Done ())
 eputStrLn s = eputStr (s ++ "\n")
 
-print :: Show a => a -> Program ()
+print :: Show a => a -> IO ()
 print x = putStrLn (show x)
 
 -- | A line of standard input ("" at the end of input).
-getLine :: Program String
+getLine :: IO String
 getLine = Do (ReadLine stdin) (\r -> Done (fromResult "" r))
 
-getArgs :: Program [String]
+getArgs :: IO [String]
 getArgs = Do GetArgs Done
 
-readFile :: String -> Program (Result String String)
+readFile :: String -> IO (Result String String)
 readFile p = do
     r <- openFile p
     case r of
@@ -247,11 +247,11 @@ readFile p = do
             _ <- hClose h
             return s
 
-writeFile, appendFile :: String -> String -> Program (Result String ())
+writeFile, appendFile :: String -> String -> IO (Result String ())
 writeFile p s = createFile p >>= writeAll s
 appendFile p s = openAppend p >>= writeAll s
 
-writeAll :: String -> Result String Handle -> Program (Result String ())
+writeAll :: String -> Result String Handle -> IO (Result String ())
 writeAll _ (Err e) = return (Err e)
 writeAll s (Ok h) = do
     w <- hPutStr h s
@@ -261,23 +261,6 @@ writeAll s (Ok h) = do
 fromResult :: a -> Result e a -> a
 fromResult _ (Ok a) = a
 fromResult d (Err _) = d
-
--- Threads ------------------------------------------------------------------
-
--- | Run a program on a new thread. It shares nothing with this one.
-spawn :: Program () -> Program ()
-spawn p = Do (Spawn p) Done
-
-newChan :: Program (Chan a)
-newChan = Do NewChan Done
-
--- | Hand a value to whoever receives on the channel (never blocks).
-send :: Chan a -> a -> Program ()
-send c x = Do (Send c x) Done
-
--- | Wait for the next value on the channel.
-recv :: Chan a -> Program a
-recv c = Do (Recv c) Done
 
 mapM_ :: Monad m => (a -> m ()) -> [a] -> m ()
 mapM_ _ [] = return ()

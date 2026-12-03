@@ -60,7 +60,7 @@ showInts (x : xs) = "[" ++ show x ++ go xs
     go [] = "]"
     go (y : ys) = "," ++ show y ++ go ys
 
-main :: Program ()
+main :: IO ()
 main = do
     args <- getArgs
     let k = length args + 1

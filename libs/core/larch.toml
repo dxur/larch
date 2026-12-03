@@ -1,0 +1,9 @@
+# The core library lhc compiles every program against (lang items and the
+# Prelude). A package only so that editors (larch-analyzer) give its modules
+# lhc's language; lhc finds it on its own, so it is not a workspace member.
+[package]
+name = "lhc-core"
+version = "0.1.0"
+compiler = "lhc"
+description = "lhc's core library: lang items (Lhc.Core) and the Prelude"
+license = "MIT"

@@ -17,12 +17,6 @@ pub enum Prim {
     ReadLine,
     ReadAll,
     GetArgs,
-    // Threads and channels: performed by the machine's scheduler, since
-    // they carry program values rather than plain data.
-    Spawn,
-    NewChan,
-    Send,
-    Recv,
 }
 
 /// Plain data crossing the boundary between program and runtime.
@@ -32,7 +26,6 @@ pub enum Data {
     Str(String),
     StrList(Vec<String>),
     Handle(i64),
-    Chan(i64),
     /// `Ok x` / `Err message`: expected failures are values.
     Ok(Box<Data>),
     Err(String),
@@ -42,11 +35,8 @@ pub enum Data {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Kind {
     Str,
-    /// `Handle n` / `Chan n`: a constructor around an `Int`.
+    /// `Handle n`: a constructor around an `Int`.
     Handle,
-    Chan,
-    /// Any program value (a message, or a `Program` to spawn).
-    Value,
 }
 
 impl Prim {
@@ -60,10 +50,6 @@ impl Prim {
         ("Lhc.Core.ReadLine", Prim::ReadLine),
         ("Lhc.Core.ReadAll", Prim::ReadAll),
         ("Lhc.Core.GetArgs", Prim::GetArgs),
-        ("Lhc.Core.Spawn", Prim::Spawn),
-        ("Lhc.Core.NewChan", Prim::NewChan),
-        ("Lhc.Core.Send", Prim::Send),
-        ("Lhc.Core.Recv", Prim::Recv),
     ];
 
     pub fn from_lang_item(name: &str) -> Option<Prim> {
@@ -75,10 +61,7 @@ impl Prim {
             Prim::OpenRead | Prim::OpenWrite | Prim::OpenAppend => &[Kind::Str],
             Prim::Close | Prim::ReadLine | Prim::ReadAll => &[Kind::Handle],
             Prim::Write => &[Kind::Handle, Kind::Str],
-            Prim::GetArgs | Prim::NewChan => &[],
-            Prim::Spawn => &[Kind::Value],
-            Prim::Send => &[Kind::Chan, Kind::Value],
-            Prim::Recv => &[Kind::Chan],
+            Prim::GetArgs => &[],
         }
     }
 
@@ -93,16 +76,7 @@ impl Prim {
             Prim::ReadLine => "read_line",
             Prim::ReadAll => "read_all",
             Prim::GetArgs => "get_args",
-            Prim::Spawn => "spawn",
-            Prim::NewChan => "new_chan",
-            Prim::Send => "send",
-            Prim::Recv => "recv",
         }
-    }
-
-    /// Performed by the scheduler, not by [`World::perform`].
-    pub fn is_concurrency(self) -> bool {
-        matches!(self, Prim::Spawn | Prim::NewChan | Prim::Send | Prim::Recv)
     }
 }
 
@@ -115,7 +89,7 @@ enum Stream {
 }
 
 /// The real world, as seen by the runtime: the program's arguments and its
-/// open handles. Shared by every thread; each handle has its own lock.
+/// open handles.
 pub struct World {
     args: Vec<String>,
     handles: Mutex<Vec<Option<Arc<Mutex<Stream>>>>>,
@@ -151,7 +125,7 @@ impl World {
         }
     }
 
-    /// Perform one primitive (not a concurrency one). I/O failures are
+    /// Perform one primitive. I/O failures are
     /// `Data::Err` values; `Err` is a bug (arguments of the wrong shape).
     pub fn perform(&self, prim: Prim, args: Vec<Data>) -> Result<Data, String> {
         let mut args = args.into_iter();
@@ -255,9 +229,6 @@ impl World {
                 }
             }
             Prim::GetArgs => Data::StrList(self.args.clone()),
-            Prim::Spawn | Prim::NewChan | Prim::Send | Prim::Recv => {
-                return Err(format!("internal error: {prim:?} is performed by the scheduler"));
-            }
         })
     }
 }

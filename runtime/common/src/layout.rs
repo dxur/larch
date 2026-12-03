@@ -80,8 +80,7 @@ pub mod cons {
     pub const OK: usize = 9;
     pub const ERR: usize = 10;
     pub const HANDLE: usize = 11;
-    pub const CHAN: usize = 12;
     /// Followed by one entry per `Prim::TABLE` row, in order.
-    pub const PRIMS: usize = 13;
-    pub const LEN: usize = PRIMS + 12;
+    pub const PRIMS: usize = 12;
+    pub const LEN: usize = PRIMS + 8;
 }

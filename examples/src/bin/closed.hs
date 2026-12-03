@@ -25,7 +25,7 @@ pairs s q i n = if i == n then s * 100000 + q else pairs (s + i) (q + i * i) (i 
 wrapping :: Int -> Int -> Int -> Int
 wrapping acc i n = if i <= n then wrapping (acc + i * 4611686018427387904 + i * i * 3037000499) (i + 1) n else acc
 
-main :: Program ()
+main :: IO ()
 main = do
     args <- getArgs
     let k = length args + 1
