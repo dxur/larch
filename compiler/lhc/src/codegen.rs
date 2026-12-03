@@ -180,6 +180,9 @@ struct AltEv {
     /// The scrutinee's evaluated pointer (for constructor alternatives).
     w: String,
     binds: Vec<(VarId, String)>,
+    /// The bound variable is the scrutinee itself (`C# c`: a `Char` is an
+    /// immediate), so there is no cell and nothing to count.
+    alias: bool,
     body: Vec<Ev>,
 }
 
@@ -314,9 +317,16 @@ enum Rel {
     None,
 }
 
-/// `dup`/`drop`/`decref` of a pointer; nothing for statics (`@...`).
+/// `dup`/`drop`/`decref` of a pointer; nothing for statics (`@...`) and
+/// immediates.
 fn rc(op: &str, p: &str) -> String {
-    if p.starts_with('@') { String::new() } else { format!("  call void @{op}(ptr {p})\n") }
+    if p.starts_with('@') || p.starts_with("inttoptr") { String::new() } else { format!("  call void @{op}(ptr {p})\n") }
+}
+
+/// An immediate `Int` or `Char`: `(v << 1) | 1` in the pointer itself.
+pub fn immediate(v: i64) -> Option<String> {
+    let t = v.checked_mul(2)?;
+    Some(format!("inttoptr (i64 {} to ptr)", t | 1))
 }
 
 fn fun_header(arity: usize, ncap: usize) -> u64 {
@@ -399,6 +409,7 @@ fn resolve(evs: &[Ev], live: &mut BTreeMap<VarId, String>, out: &mut HashMap<usi
                     let unused: Vec<String> = a.binds.iter().filter(|(x, _)| !l.contains_key(x)).map(|(_, p)| p.clone()).collect();
                     let b_used = l.contains_key(&a.b);
                     match scr {
+                        _ if a.alias => {}
                         Scr::Static => {}
                         Scr::Var { .. } if borrowed => {
                             used.iter().for_each(|p| t.push_str(&rc("dup", p)));
@@ -470,9 +481,18 @@ impl Gen<'_> {
         }
         let n = format!("@lit{}", self.uniq());
         let word = |kind: u64, v: i64| format!("{n} = private unnamed_addr constant [2 x i64] [i64 {}, i64 {v}]", header(kind, 0));
+        match l {
+            Lit::Int(i) => {
+                if let Some(imm) = immediate(*i) {
+                    return imm;
+                }
+            }
+            Lit::Char(c) => return immediate(*c as i64).unwrap(),
+            _ => {}
+        }
         let def = match l {
             Lit::Int(i) => word(layout::INT, *i),
-            Lit::Char(c) => word(layout::CHAR, *c as i64),
+            Lit::Char(_) => unreachable!(),
             Lit::Double(d) => word(layout::DOUBLE, d.to_bits() as i64),
             // Only ever inside `Integer` constructors that do not fit `Int`;
             // integerToInt rejects them by constructor before looking here.
@@ -554,6 +574,9 @@ impl Gen<'_> {
                 let Expr::Con(c) = **h else { return None };
                 if self.con_arity(c) != xs.len() {
                     return None;
+                }
+                if c == self.p.wired.char_box {
+                    return self.static_data(&xs[0]);
                 }
                 let mut fields = Vec::with_capacity(xs.len());
                 for x in xs {
@@ -716,17 +739,21 @@ impl Gen<'_> {
         x
     }
 
+    /// The raw value of an evaluated `Int` or `Char`: an immediate, or a
+    /// boxed `Int` too large for one.
     fn load_raw(&mut self, f: &mut F, o: &str) -> String {
-        let p = f.t();
-        f.emit(&format!("{p} = getelementptr i64, ptr {o}, i64 1"));
         let x = f.t();
-        f.emit(&format!("{x} = load i64, ptr {p}"));
+        f.emit(&format!("{x} = call i64 @unbox(ptr {o})"));
         x
     }
 
     fn alloc_con(&mut self, f: &mut F, c: ConId, fields: &[String]) -> String {
         if fields.is_empty() {
             return self.con_value(c);
+        }
+        // `C# c` is `c`: a `Char` is an immediate.
+        if c == self.p.wired.char_box {
+            return fields[0].clone();
         }
         let o = self.alloc(f, 1 + fields.len(), header(layout::CON, c as u64));
         for (i, x) in fields.iter().enumerate() {
@@ -736,10 +763,13 @@ impl Gen<'_> {
     }
 
     fn box_int(&mut self, f: &mut F, raw: &str) -> String {
-        let o = self.alloc(f, 2, header(layout::INT, 0));
-        let p = f.t();
-        f.emit(&format!("{p} = getelementptr i64, ptr {o}, i64 1"));
-        f.emit(&format!("store i64 {raw}, ptr {p}"));
+        if let Ok(i) = raw.parse::<i64>() {
+            if let Some(imm) = immediate(i) {
+                return imm;
+            }
+        }
+        let o = f.t();
+        f.emit(&format!("{o} = call ptr @box(i64 {raw})"));
         o
     }
 
@@ -1274,7 +1304,11 @@ impl Gen<'_> {
                 Pat::Default => {}
             }
         }
-        if on_con {
+        let char_only = alts.iter().all(|a| matches!(a.pat, Pat::Con(c) if c == self.p.wired.char_box) || a.pat == Pat::Default);
+        if on_con && char_only {
+            let i = alts.iter().position(|a| a.pat != Pat::Default).unwrap();
+            f.emit(&format!("br label %{}", labels[i]));
+        } else if on_con {
             let h = f.t();
             f.emit(&format!("{h} = load i64, ptr {v}"));
             let c = self.payload(f, &h);
@@ -1302,6 +1336,14 @@ impl Gen<'_> {
             Val::P(v, _) => v,
             Val::I(_) => String::new(),
         };
+        if let (Pat::Con(c), [x]) = (pat, binds) {
+            if *c == self.p.wired.char_box {
+                f.env.insert(*x, Val::P(w.clone(), true));
+                let site = f.site();
+                f.alt_begin(AltEv { site, b, w: w.clone(), binds: vec![(*x, w)], alias: true, body: Vec::new() });
+                return;
+            }
+        }
         if let (Pat::Con(_), false) = (pat, binds.is_empty()) {
             for (i, x) in binds.iter().enumerate() {
                 let p = self.load(f, &w, i + 1);
@@ -1310,7 +1352,7 @@ impl Gen<'_> {
             }
         }
         let site = f.site();
-        f.alt_begin(AltEv { site, b, w, binds: fields, body: Vec::new() });
+        f.alt_begin(AltEv { site, b, w, binds: fields, alias: false, body: Vec::new() });
     }
 
     fn payload(&mut self, f: &mut F, h: &str) -> String {
@@ -1324,9 +1366,7 @@ impl Gen<'_> {
     // Builtins -------------------------------------------------------------
 
     fn char_of(&mut self, f: &mut F, e: &Expr) -> String {
-        let (boxed, rel) = self.inspect(f, e);
-        let fld = self.load(f, &boxed, 1);
-        let ch = self.eval(f, &fld);
+        let (ch, rel) = self.inspect(f, e);
         let r = self.load_raw(f, &ch);
         self.release(f, rel);
         r
@@ -1623,6 +1663,11 @@ define private void @freecell(ptr %p, i64 %n) alwaysinline {
 ; Reference counts live in the header's upper 32 bits; 0 means static.
 define private void @dup(ptr %p) alwaysinline {
 entry:
+  %pi = ptrtoint ptr %p to i64
+  %tag = and i64 %pi, 1
+  %imm = icmp ne i64 %tag, 0
+  br i1 %imm, label %done, label %obj
+obj:
   %h = load i64, ptr %p
   %counted = icmp uge i64 %h, 4294967296
   br i1 %counted, label %inc, label %done
@@ -1636,6 +1681,11 @@ done:
 
 define private void @drop(ptr %p) alwaysinline {
 entry:
+  %pi = ptrtoint ptr %p to i64
+  %tag = and i64 %pi, 1
+  %imm = icmp ne i64 %tag, 0
+  br i1 %imm, label %done, label %obj
+obj:
   %h = load i64, ptr %p
   %many = icmp uge i64 %h, 8589934592
   br i1 %many, label %dec, label %last
@@ -1656,6 +1706,11 @@ done:
 ; Drop a reference known not to be the last.
 define private void @decref(ptr %p) alwaysinline {
 entry:
+  %pi = ptrtoint ptr %p to i64
+  %tag = and i64 %pi, 1
+  %imm = icmp ne i64 %tag, 0
+  br i1 %imm, label %done, label %obj
+obj:
   %h = load i64, ptr %p
   %counted = icmp uge i64 %h, 4294967296
   br i1 %counted, label %dec, label %done
@@ -1674,6 +1729,11 @@ done:
             "; Force a value, borrowing the pointer: the result lives as long as it.
 define private ptr @ev(ptr %p) alwaysinline {{
 entry:
+  %pi = ptrtoint ptr %p to i64
+  %tag = and i64 %pi, 1
+  %imm = icmp ne i64 %tag, 0
+  br i1 %imm, label %fast, label %obj
+obj:
   %h = load i64, ptr %p
   %k = and i64 %h, 255
   %d = sub i64 %k, {thunk}
@@ -1691,6 +1751,11 @@ entry:
   br label %loop
 loop:
   %p = phi ptr [ %p0, %entry ], [ %v, %ind ]
+  %pi = ptrtoint ptr %p to i64
+  %tag = and i64 %pi, 1
+  %imm = icmp ne i64 %tag, 0
+  br i1 %imm, label %done, label %obj
+obj:
   %h = load i64, ptr %p
   %k = and i64 %h, 255
   switch i64 %k, label %done [ i64 {thunk}, label %thunk i64 {ind}, label %ind ]
@@ -1717,6 +1782,11 @@ done:
 ; updated.
 define private ptr @evo(ptr %p) alwaysinline {{
 entry:
+  %pi = ptrtoint ptr %p to i64
+  %tag = and i64 %pi, 1
+  %imm = icmp ne i64 %tag, 0
+  br i1 %imm, label %fast, label %obj
+obj:
   %h = load i64, ptr %p
   %k = and i64 %h, 255
   %d = sub i64 %k, {thunk}
@@ -1731,6 +1801,11 @@ slow:
 
 define ptr @lhc_evo(ptr %p) {{
 entry:
+  %pi = ptrtoint ptr %p to i64
+  %tag = and i64 %pi, 1
+  %imm = icmp ne i64 %tag, 0
+  br i1 %imm, label %done, label %obj
+obj:
   %h = load i64, ptr %p
   %k = and i64 %h, 255
   switch i64 %k, label %done [ i64 {thunk}, label %thunk i64 {ind}, label %ind ]
@@ -1772,6 +1847,41 @@ done:
   ret ptr %p
 }}
 
+; Ints and Chars are immediates, `(v << 1) | 1`; an Int that does not fit
+; in 63 bits is a boxed INT object.
+define private i64 @unbox(ptr %p) alwaysinline {{
+entry:
+  %pi = ptrtoint ptr %p to i64
+  %tag = and i64 %pi, 1
+  %imm = icmp ne i64 %tag, 0
+  br i1 %imm, label %i, label %b
+i:
+  %v = ashr i64 %pi, 1
+  ret i64 %v
+b:
+  %fp = getelementptr i64, ptr %p, i64 1
+  %x = load i64, ptr %fp
+  ret i64 %x
+}}
+
+define private ptr @box(i64 %v) alwaysinline {{
+entry:
+  %s = shl i64 %v, 1
+  %back = ashr i64 %s, 1
+  %fits = icmp eq i64 %back, %v
+  br i1 %fits, label %i, label %b
+i:
+  %t = or i64 %s, 1
+  %ip = inttoptr i64 %t to ptr
+  ret ptr %ip
+b:
+  %o = call ptr @alloc(i64 2)
+  store i64 {int_hdr}, ptr %o
+  %fp = getelementptr i64, ptr %o, i64 1
+  store i64 %v, ptr %fp
+  ret ptr %o
+}}
+
 define ptr @lhc_apply_1(ptr %f, ptr %x1) {{
   %r = call tailcc ptr @ap1(ptr %f, ptr %x1)
   ret ptr %r
@@ -1780,6 +1890,7 @@ define ptr @lhc_apply_1(ptr %f, ptr %x1) {{
 ",
             thunk = layout::THUNK,
             ind = layout::IND,
+            int_hdr = fresh(layout::INT, 0),
         );
         // LHC_CHECK_RC=1: freed objects are poisoned instead of reused, every
         // reference operation checks for poison, and the number of objects
@@ -1843,9 +1954,9 @@ define private void @stat_alloc(i64 %n) alwaysinline {{
             };
             entry(&mut self.code, "define private ptr @alloc(i64 %n) alwaysinline {\nentry:\n", "  call void @stat_alloc(i64 %n)\n");
             entry(&mut self.code, "define private void @freecell(ptr %p, i64 %n) alwaysinline {\n", &format!("  call void @stat(i64 {FREES}, i64 1)\n  call void @stat(i64 {FREED_WORDS}, i64 %n)\n"));
-            entry(&mut self.code, "define private void @dup(ptr %p) alwaysinline {\nentry:\n", &format!("  call void @stat(i64 {DUPS}, i64 1)\n"));
-            entry(&mut self.code, "define private void @drop(ptr %p) alwaysinline {\nentry:\n", &format!("  call void @stat(i64 {DROPS}, i64 1)\n"));
-            entry(&mut self.code, "define private void @decref(ptr %p) alwaysinline {\nentry:\n", &format!("  call void @stat(i64 {DROPS}, i64 1)\n"));
+            entry(&mut self.code, "define private void @dup(ptr %p) alwaysinline {\nentry:\n  %pi = ptrtoint ptr %p to i64\n  %tag = and i64 %pi, 1\n  %imm = icmp ne i64 %tag, 0\n  br i1 %imm, label %done, label %obj\nobj:\n", &format!("  call void @stat(i64 {DUPS}, i64 1)\n"));
+            entry(&mut self.code, "define private void @drop(ptr %p) alwaysinline {\nentry:\n  %pi = ptrtoint ptr %p to i64\n  %tag = and i64 %pi, 1\n  %imm = icmp ne i64 %tag, 0\n  br i1 %imm, label %done, label %obj\nobj:\n", &format!("  call void @stat(i64 {DROPS}, i64 1)\n"));
+            entry(&mut self.code, "define private void @decref(ptr %p) alwaysinline {\nentry:\n  %pi = ptrtoint ptr %p to i64\n  %tag = and i64 %pi, 1\n  %imm = icmp ne i64 %tag, 0\n  br i1 %imm, label %done, label %obj\nobj:\n", &format!("  call void @stat(i64 {DROPS}, i64 1)\n"));
             self.code = self.code.replace("thunk:\n  %cp = getelementptr i64, ptr %p, i64 1\n", &format!("thunk:\n  call void @stat(i64 {FORCED}, i64 1)\n  %cp = getelementptr i64, ptr %p, i64 1\n"));
         }
         self.stats = stats;

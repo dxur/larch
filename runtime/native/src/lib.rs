@@ -18,6 +18,19 @@ use lhc_rt_common::{Data, Kind, Prim, World};
 
 type Obj = *mut u64;
 
+/// Ints and Chars are immediates: `(v << 1) | 1` in the pointer itself.
+fn is_imm(p: Obj) -> bool {
+    p as usize & 1 != 0
+}
+
+fn imm(v: i64) -> Obj {
+    ((v << 1) | 1) as usize as Obj
+}
+
+fn imm_value(p: Obj) -> i64 {
+    (p as usize as i64) >> 1
+}
+
 unsafe extern "C" {
     /// Evaluate to weak head normal form, borrowing `p`: the result lives as
     /// long as `p` does.
@@ -131,6 +144,9 @@ pub unsafe extern "C" fn rt_free(p: Obj) {
             let (size, first, n) = shape(*q);
             for i in first..first + n {
                 let c = *q.add(i) as Obj;
+                if is_imm(c) {
+                    continue;
+                }
                 let h = *c;
                 if h >= 2 * RC_ONE {
                     *c = h - RC_ONE;
@@ -153,6 +169,9 @@ pub unsafe extern "C" fn rt_free(p: Obj) {
 
 unsafe fn dup(p: Obj) {
     unsafe {
+        if is_imm(p) {
+            return;
+        }
         rt_check(p);
         if *p >= RC_ONE {
             *p += RC_ONE;
@@ -162,6 +181,9 @@ unsafe fn dup(p: Obj) {
 
 unsafe fn drop_ref(p: Obj) {
     unsafe {
+        if is_imm(p) {
+            return;
+        }
         rt_check(p);
         let h = *p;
         if h >= 2 * RC_ONE {
@@ -208,7 +230,7 @@ fn checking() -> bool {
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rt_check(p: Obj) {
-    if unsafe { *p } == POISON {
+    if !is_imm(p) && unsafe { *p } == POISON {
         die("internal error: use of a freed object (lhc memory management bug)");
     }
 }
@@ -246,12 +268,18 @@ unsafe fn con(which: usize, fields: &[Obj]) -> Obj {
 
 /// The constructor id of an evaluated object, if it is a constructor.
 unsafe fn con_of(p: Obj) -> Option<u64> {
+    if is_imm(p) {
+        return None;
+    }
     let h = unsafe { *p };
     (layout::kind(h) == layout::CON).then_some(layout::payload(h))
 }
 
 unsafe fn int_value(i: i64) -> Obj {
     unsafe {
+        if (i << 1) >> 1 == i {
+            return imm(i);
+        }
         let o = alloc(2);
         *o = fresh(layout::INT, 0);
         *o.add(1) = i as u64;
@@ -259,13 +287,9 @@ unsafe fn int_value(i: i64) -> Obj {
     }
 }
 
+/// A `Char` (`C# c`) is the immediate `c`.
 unsafe fn char_value(c: char) -> Obj {
-    unsafe {
-        let ch = alloc(2);
-        *ch = fresh(layout::CHAR, 0);
-        *ch.add(1) = c as u64;
-        con(cons::CHAR_BOX, &[ch])
-    }
+    imm(c as i64)
 }
 
 /// Build a list from values, ending in `tail` (or `[]`).
@@ -299,9 +323,8 @@ unsafe fn read_string(mut p: Obj) -> String {
                     return out;
                 }
                 Some(c) if c == con_id(cons::CONS) => {
-                    let boxed = lhc_eval(field(cell, 1));
-                    let ch = lhc_eval(field(boxed, 1));
-                    out.push(char::from_u32(*ch.add(1) as u32).unwrap_or('\u{fffd}'));
+                    let ch = lhc_eval(field(cell, 1));
+                    out.push(char::from_u32(int_of(ch) as u32).unwrap_or('\u{fffd}'));
                     p = field(cell, 2);
                     dup(p);
                     drop_ref(cell);
@@ -312,11 +335,16 @@ unsafe fn read_string(mut p: Obj) -> String {
     }
 }
 
+/// The value of an evaluated `Int` or `Char` (borrowed).
+unsafe fn int_of(p: Obj) -> i64 {
+    if is_imm(p) { imm_value(p) } else { unsafe { *p.add(1) as i64 } }
+}
+
 /// `Handle n` (consumed): the `n`.
 unsafe fn boxed_int(p: Obj) -> i64 {
     unsafe {
         let v = lhc_evo(p);
-        let n = *lhc_eval(field(v, 1)).add(1) as i64;
+        let n = int_of(lhc_eval(field(v, 1)));
         drop_ref(v);
         n
     }

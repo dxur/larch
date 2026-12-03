@@ -1,7 +1,11 @@
 //! Heap object layout shared by generated code and the native runtime.
 //!
-//! Every value is a pointer to an object of 8-byte words. Word 0 is the
-//! header:
+//! A value is a word: an *immediate* or a pointer to an object.
+//!
+//! * Immediates (low bit 1) are `(v << 1) | 1`: every `Char`, and every `Int`
+//!   that fits in 63 bits. They are never allocated, counted or freed. A
+//!   `Char` is `C# c` in Core; the box is the identity, so `C# c` *is* `c`.
+//! * Objects are made of 8-byte words. Word 0 is the header:
 //!
 //! ```text
 //! bits 0..8    kind
@@ -16,8 +20,8 @@
 //! PAP    [hdr(nargs), fun, arg...]        partial application of a FUN
 //! THUNK  [hdr(ncap), code, free...]       code: tailcc ptr (ptr self) -> WHNF
 //! IND    [hdr(ncap), value, (dead)...]    a thunk after evaluation
-//! INT    [hdr, i64]
-//! CHAR   [hdr, i64 code point]
+//! INT    [hdr, i64]                      an Int too large for an immediate
+//! CHAR   [hdr, i64 code point]           (unused: chars are immediates)
 //! BYTES  [hdr(len), ptr]                  a byte-array literal (always static)
 //! DOUBLE [hdr, f64 bits]
 //! ```
